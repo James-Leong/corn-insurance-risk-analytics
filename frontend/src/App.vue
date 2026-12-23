@@ -1,127 +1,689 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import './platform.css'
+import './v3.css'
 import Icon from './platform/Icon.vue'
-import BusinessModule from './platform/BusinessModule.vue'
-import RiskModule from './platform/RiskModule.vue'
-import SettlementModule from './platform/SettlementModule.vue'
-import ResearchModule from './platform/ResearchModule.vue'
-import CommandDialog from './platform/CommandDialog.vue'
-import BatchImport from './platform/BatchImport.vue'
-import RecordTable from './platform/RecordTable.vue'
-import ScenarioDialog from './platform/ScenarioDialog.vue'
 import DecisionModule from './platform/DecisionModule.vue'
-import type { BusinessRecord, Column, CommandForm, SessionUser, Workspace } from './platform/types'
-import { actions, commandForm } from './platform/commands'
-import { clearSession, hasSession, platformApi, request } from './platform/api'
-import { date, fmt, label, tone } from './platform/labels'
-type ImportRow = {row:number;valid:boolean;values:Record<string,unknown>;errors:string[]}
+import DataCenter from './platform/DataCenter.vue'
+import ResearchV3 from './platform/ResearchV3.vue'
+import PricingV6 from './platform/PricingV6.vue'
+import MonitorV6 from './platform/MonitorV6.vue'
+import DesignV3 from './platform/DesignV3.vue'
+import ProposalV3 from './platform/ProposalV3.vue'
+import { useAvailability } from './platform/pilot'
+import ScenarioV3 from './platform/ScenarioV3.vue'
+import FollowV3 from './platform/FollowV3.vue'
+import PlanFinder from './platform/PlanFinder.vue'
+import { clearDraft, startDraft, storeDraft, type ScenarioInput } from './platform/designDraft'
+import {
+  v3,
+  signIn,
+  portalSignIn,
+  restoreSession,
+  SessionError,
+  bindSession,
+  revokeSession,
+  keyOf,
+  type Workspace,
+  type Employee,
+  type Proposal,
+  type Handoff,
+} from './platform/v3'
 
-const modules=[
- {id:'decision',label:'玉米态势',icon:'grain',subtitle:'市场、农情与业务决策',pages:[{id:'decision',label:'态势总览'},{id:'futures',label:'期货看板'},{id:'agri-risk',label:'农情与政策'}]},
- {id:'business',label:'投保与保单',icon:'policy',subtitle:'申请、核保与有效责任',pages:[{id:'overview',label:'业务总览'},{id:'applications',label:'投保批次 / 申请'},{id:'policies',label:'保单详情'}]},
- {id:'research',label:'数据与研究',icon:'research',subtitle:'主题数据与业务量化',pages:[{id:'data',label:'玉米数据浏览'},{id:'experiments',label:'研究实验'},{id:'reports',label:'研究报告'}]},
- {id:'risk',label:'风险转移与组合',icon:'risk',subtitle:'再保、对冲与责任匹配',pages:[{id:'portfolio',label:'责任组合'},{id:'arrangements',label:'再保 / 对冲安排'},{id:'executions',label:'订单执行'}]},
- {id:'settlement',label:'结算与赔付',icon:'settlement',subtitle:'采价、核赔与资金对账',pages:[{id:'fixings',label:'采价核赔'},{id:'cash',label:'收付明细'},{id:'reconciliation',label:'对账结案'}]},
+import type { Judgment } from './platform/decisionTypes'
+
+const modules: { title: string; icon: string; pages: Record<string, string>; action: string }[] = [
+  {
+    title: '数据中心',
+    icon: 'research',
+    action: 'read',
+    pages: {
+      home: '监控首页',
+      decision: '供需态势',
+      futures: '期货看板',
+      'agri-risk': '农情与政策',
+      data: '数据查询',
+    },
+  },
+  {
+    title: '模型测算',
+    icon: 'spark',
+    action: 'research',
+    pages: { experiments: '研究预测', pricing: '档位对比', reports: '测算报告' },
+  },
+  { title: '方案设计', icon: 'policy', action: 'sales', pages: { design: '方案设计' } },
+  {
+    title: '展业与跟进',
+    icon: 'file',
+    action: 'sales',
+    pages: { follow: '建议书与交接', show: '保障讲解', receipts: '回执核验' },
+  },
 ]
-const descriptions:Record<string,string>={overview:'从一批投保申请开始，跟进有效责任、团队待办与关键业务节点。',applications:'逐户接收申请、审核资料及保费，跟踪保险核心出单确认。',policies:'以保单版本为依据，查看条款、责任及全链业务档案。',data:'浏览合约行情、贸易和供需数据，核查来源、发布时点与使用口径。',experiments:'配置数据、因子和注册模型，自主完成保险业务研究与历史验证。',reports:'保存可复核的研究版本，为承保与风险安排提供业务依据。',portfolio:'联合查看保单责任、再保分出、对冲合同与实际匹配情况。',arrangements:'关联已有再保安排，编制对冲方案，核对报价并提交审批。',executions:'跟踪交易请求、分批确认与异常查单，以实际确认量形成合同。',fixings:'依合同采价并锁定，核定赔款、复核批准后生成应付事项。',cash:'将应收应付、预占、在途与实际现金分开，跟进部分支付和回款。',reconciliation:'核对业务及现金事实，保留差异、处置依据和未结事项。'}
-Object.assign(descriptions,{decision:'汇集玉米供需、期货行情、农情与政策资料，连接业务判断与日常办理。',futures:'聚焦本产品指定合约，查看真实历史行情及对冲参考。','agri-risk':'比较产区天气与土壤，跟进灾害研判及政策影响。'})
-const page=ref('decision'), moduleId=computed(()=>modules.find(m=>m.pages.some(p=>p.id===page.value))?.id||'decision')
-const activeModule=computed(()=>modules.find(m=>m.id===moduleId.value)||modules[0]!),pageTitle=computed(()=>page.value==='decision'?'玉米态势':activeModule.value.pages.find(p=>p.id===page.value)?.label||'玉米态势')
-const user=ref<SessionUser|null>(null),workspace=ref<Workspace|null>(null),projectId=ref('PRJ-001')
-const username=ref(''),password=ref(''),loginBusy=ref(false),booting=ref(true),loading=ref(false),loginError=ref(''),loadError=ref(''),notice=ref(''),mobileMenu=ref(false)
-const form=ref<CommandForm|null>(null),formBusy=ref(false),formError=ref(''),requestId=ref(''),batchImport=ref(false),selected=ref<{type:string;id:string}|null>(null)
-const scenarioOpen=ref(false)
-const selectedDecision=ref<BusinessRecord|null>(null)
-let contextVersion=0,loadSequence=0
-const collections:Record<string,string>={application:'applications',policy:'policies',reinsurance:'reinsurance',plan:'plans',execution:'executions',hedge:'hedges',fixing:'fixings',claim:'claims',payable:'payables',payment:'payments',recovery:'recoveries',reconciliation:'reconciliations',batch:'batches',project:'projects',allocation:'allocations'}
-const entityNames:Record<string,string>={application:'投保申请',policy:'保单责任',reinsurance:'再保安排',plan:'对冲方案',execution:'交易执行',hedge:'对冲合同',fixing:'采价快照',claim:'赔款核定',payable:'应付事项',payment:'付款申请',recovery:'风险转移回收',reconciliation:'对账差异',batch:'导入批次',project:'项目档案',allocation:'责任匹配'}
-const record=computed(()=>{if(!selected.value||!workspace.value)return null;const list=workspace.value[collections[selected.value.type]||''];return Array.isArray(list)?(list as BusinessRecord[]).find(r=>r.id===selected.value?.id)||null:null})
-const recordActions=computed(()=>record.value&&selected.value&&user.value?actions(selected.value.type,record.value,user.value.role):[])
-const fieldLabels:Record<string,string>={applicant_name:'投保人',insured_name:'被保险人',customer_id:'客户编号',region:'标的区域',phone:'联系电话',tons:'保障 / 名义数量（吨）',area_mu:'种植面积（亩）',period_start:'责任起期',period_end:'责任止期',premium_due:'应收保费（元）',premium_received:'已收保费（元）',premium:'保费（元）',policy_no:'保单号',application_id:'来源申请',contract:'指定合约',guarantee_price:'保障价格（元/吨）',responsibility_version:'责任版本',product_version:'产品版本',price_field:'采价字段',source:'来源',created_at:'创建时间',updated_at:'最后更新',review_reason:'审核意见',reviewed_by:'复核人员',created_by:'经办人员',contract_no:'外部合同号',counterparty:'相对方',structure:'再保结构',ratio:'分出比例',calculation_basis:'摊回基础',limit:'限额（元）',reference:'确认凭证',name:'业务名称',tool:'交易工具',direction:'交易方向',strike_price:'执行价格（元/吨）',premium_per_ton:'权利金（元/吨）',budget:'费用预算（元）',quote_expires_at:'报价有效至',quote_reference:'报价凭证',approval_version:'批准版本',approved_by:'审批人',reason:'办理依据',report_id:'引用研究报告',basis:'责任基础',plan_id:'批准方案',requested_tons:'请求数量（吨）',confirmed_tons:'累计确认（吨）',reserved_tons:'仍预占数量（吨）',external_no:'外部编号',external_id:'外部编号',execution_id:'执行请求',policy_id:'保单责任编号',hedge_id:'对冲合同编号',expected_count:'应采观测数',actual_count:'实际观测数',average_price:'锁定均价（元/吨）',unit:'单位',rule_version:'计算规则版本',source_version:'来源版本',source_error:'来源异常',fixing_id:'锁定采价编号',rule_amount:'规则参考额（元）',assessed_amount:'人工核定额（元）',approved_amount:'批准累计额（元）',claim_id:'关联赔案',kind:'收付用途 / 类型',amount:'本次 / 应付金额（元）',paid_amount:'已确认实付（元）',reserved_amount:'在途及预占（元）',balance:'可付余额（元）',payable_id:'应付事项',expected_amount:'预计回收（元）',confirmed_amount:'确认应收（元）',received_amount:'累计实收（元）',message:'原始发现',resolution_reason:'处理依据',resolution_reference:'处置凭证',source_id:'来源编号',row_count:'导入行数',error_count:'错误行数',notification_status:'通知状态',review_status:'复核状态',change_reason:'变更依据',total_premium:'权利金总额（元）',missing_dates:'缺失观察日',fixing_dates:'约定采价日',expected_dates:'应采观察日',materials:'材料清单',terms_confirmed:'条款确认',policy_ids:'责任保单'}
-const allFacts=computed(()=>record.value?Object.entries(record.value).filter(([key,value])=>fieldLabels[key]&&typeof value!=='object'&&value!==null):[])
-const facts=computed(()=>allFacts.value)
-const related=computed(()=>{
- if(!record.value||!workspace.value)return []
- const r=record.value;const links:{type:string;record:BusinessRecord}[]=[]
- for(const[type,collection]of Object.entries(collections))for(const item of (workspace.value[collection] as BusinessRecord[]||[])){
-  if(item.id===r.id)continue
-  const direct=Object.entries(r).some(([k,v])=>k.endsWith('_id')&&v===item.id)||(Array.isArray(r.policy_ids)&&r.policy_ids.includes(item.id))
-  const inverse=Object.entries(item).some(([k,v])=>k.endsWith('_id')&&v===r.id)||(Array.isArray(item.policy_ids)&&item.policy_ids.includes(r.id))
-  if(direct||inverse)links.push({type,record:item})
- }
- return links.slice(0,15)
+const pricingBasisKey = 'grainguard.selectionReport.v8'
+const pricingBasis = ref('')
+const scope = ref<'mine' | 'team'>('mine')
+const judgment = ref<Judgment>()
+const basis = ref('')
+const paper = ref<InstanceType<typeof ProposalV3>>()
+function printProposal() {
+  if (paper.value?.verification === 'ready') window.print()
+}
+const user = ref<Employee>(),
+  workspace = ref<Workspace>()
+const page = ref('home'),
+  selected = ref(''),
+  designRevision = ref(0),
+  reportId = ref('')
+const policyCategory = ref('all'),
+  policyCountry = ref('all')
+const active = computed(() => modules.find((m) => Object.hasOwn(m.pages, page.value)) || modules[0])
+const current = computed(() => workspace.value?.proposals.find((p) => keyOf(p) === selected.value))
+const { needsQuote } = useAvailability(() => workspace.value)
+const archived = computed(() => {
+  const p = current.value
+  return (
+    !!p &&
+    (needsQuote(p) ||
+      workspace.value?.proposals.some(
+        (other) => other.proposal_id === p.proposal_id && other.version > p.version,
+      ))
+  )
 })
-const recordObservations=computed(()=>((record.value?.observations||[])as Record<string,unknown>[]).map((r,i)=>({...r,id:String(i),version:1,status:''})))
-Object.assign(collections,{premium_adjustment:'premium_adjustments',reinsurance_allocation:'reinsurance_allocations',decision:'decision_records'})
-Object.assign(entityNames,{premium_adjustment:'批改保费待收',reinsurance_allocation:'再保责任匹配',decision:'业务判断'})
-Object.assign(fieldLabels,{available_amount:'可付余额（元）',balance:'未付余额（元）',type:'差异类型',description:'业务说明 / 原始发现',target_id:'来源业务编号',evidence:'处置依据',payment_date:'付款日期',remaining_amount:'未结金额（元）',adjustment_amount:'保费调整额（元）',confirmed_amount:'已确认金额（元）',decision_id:'引用业务判断',disposition:'人工判断结论'})
-const observationCols:Column[]=[{key:'date',label:'约定观察日'},{key:'value',label:'实际价格',format:'money'},{key:'source',label:'价格来源'}]
-function writeNavigation(){const url=new URL(location.href);url.searchParams.delete('view');url.hash=page.value;window.history.replaceState(null,'',`${url.pathname}${url.search}${url.hash}`)}
-function navigate(id:string){if(user.value?.role==='customer'&&!['applications','policies'].includes(id))return;if(!modules.some(m=>m.pages.some(p=>p.id===id)))return;page.value=id;selected.value=null;mobileMenu.value=false;writeNavigation()}
-function changeModule(id:string){const m=modules.find(m=>m.id===id);if(m)navigate(m.pages[0]!.id)}
-function restoreNavigation(){const hash=location.hash.slice(1);page.value=user.value?.role==='customer'?(['applications','policies'].includes(hash)?hash:'applications'):modules.some(m=>m.pages.some(p=>p.id===hash))?hash:'decision';writeNavigation()}
-function applySnapshot(next:Workspace){if(next.id&&next.id!==projectId.value)return;if(!workspace.value||Number(next.revision)>=Number(workspace.value.revision))workspace.value=next}
-async function loadWorkspace(){const ctx=contextVersion,seq=++loadSequence;loading.value=true;loadError.value='';try{const next=await platformApi.workspace(projectId.value);if(ctx===contextVersion&&seq===loadSequence)applySnapshot(next)}catch(e){if(ctx===contextVersion)loadError.value=(e as Error).message}finally{if(ctx===contextVersion&&seq===loadSequence)loading.value=false}}
-async function login(){loginBusy.value=true;loginError.value='';const ctx=++contextVersion;try{const signedIn=await platformApi.login(username.value.trim(),password.value);if(ctx!==contextVersion)return;user.value=signedIn;password.value='';restoreNavigation();await loadWorkspace()}catch(e){loginError.value=(e as Error).message}finally{loginBusy.value=false}}
-async function logout(){try{await platformApi.logout()}catch(error){if(hasSession()){loadError.value=error instanceof Error?error.message:'退出未完成，请重试';return}}contextVersion++;clearSession();user.value=null;workspace.value=null;selected.value=null;selectedDecision.value=null;form.value=null;scenarioOpen.value=false;batchImport.value=false;notice.value='';password.value='';page.value='decision';mobileMenu.value=false}
-function selectRecord(type:string,value:BusinessRecord){selected.value={type,id:value.id}}
-function openCommand(id:string,value?:BusinessRecord){if(!workspace.value)return;form.value=commandForm(id,workspace.value,value);requestId.value=crypto.randomUUID();formError.value=''}
-function recordDecision(context:Record<string,unknown>){openCommand('decision.record',{id:'decision-context',version:0,status:'context',...context})}
-function enrollFromDecision(value:BusinessRecord){navigate('applications');selectedDecision.value=value;openCommand('application.create',{...value,decision_id:value.id})}
-async function submitCommand(payload:Record<string,unknown>){if(!form.value)return;const ctx=contextVersion;formBusy.value=true;formError.value='';try{const response=await platformApi.command(form.value.command,projectId.value,payload,form.value.target,requestId.value);if(ctx!==contextVersion)return;applySnapshot(response.snapshot);notice.value=response.message||'操作已保存至服务端。';const result=response.result as BusinessRecord;const command=form.value.command;form.value=null;if(command==='decision.record'&&result?.id)selectedDecision.value=result;if(command==='application.create'&&result?.id){selectedDecision.value=null;selectRecord('application',result)};if(command==='hedge.plan'&&result?.id)selectRecord('plan',result);if(command==='fixing.prepare'&&result?.id)selectRecord('fixing',result)}catch(e){if(ctx===contextVersion)formError.value=(e as Error).message}finally{if(ctx===contextVersion)formBusy.value=false}}
-function taskClicked(task:BusinessRecord){const type=Object.keys(collections).find(k=>collections[k]===task.source_type);const nav:Record<string,string>={applications:'applications',plans:'arrangements',executions:'executions',fixings:'fixings',claims:'fixings',payments:'cash',recoveries:'cash',reconciliations:'reconciliation',allocations:'portfolio',reinsurance_allocations:'arrangements',premium_adjustments:'applications'};navigate(nav[String(task.source_type)]||'overview');const rows=workspace.value?.[String(task.source_type)]as BusinessRecord[]|undefined;const target=rows?.find(r=>r.id===task.target_id);if(type&&target)selectRecord(type,target)}
-async function downloadProject(){try{const result=await request<Record<string,unknown>>(`/workspace/report?project_id=${encodeURIComponent(projectId.value)}`);const anchor=document.createElement('a');anchor.href=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'}));anchor.download='玉米保险项目业务档案.json';anchor.click();setTimeout(()=>URL.revokeObjectURL(anchor.href),1000)}catch(e){loadError.value=(e as Error).message}}
-function referenceReport(reportId:string){navigate('arrangements');openCommand('hedge.plan');const reportField=form.value?.fields.find(f=>f.key==='report_id');if(reportField)reportField.value=reportId}
-function factValue(key:string,value:unknown){if(typeof value==='boolean')return value?'已确认':'未确认';if(key.endsWith('_at'))return date(value);if(typeof value==='number')return key==='ratio'?`${fmt(value*100)}%`:fmt(value);return label(value)}
-function printable(value:unknown){return JSON.stringify(value,null,2)}
-onMounted(async()=>{if(hasSession()){try{const response=await platformApi.session();user.value=response.user;restoreNavigation();await loadWorkspace()}catch{clearSession()}}booting.value=false})
+const canSell = computed(() => !!user.value?.actions.includes('sales'))
+const canResearch = computed(() => !!user.value?.actions.includes('research'))
+const monitor = ref<InstanceType<typeof MonitorV6>>()
+const marketTicker = ref(''),
+  regionCode = ref(''),
+  policyId = ref('')
+function marketDetail(ticker: string) {
+  navigate('futures')
+  marketTicker.value = ticker
+}
+function regionDetail(code: string) {
+  policyId.value = ''
+  navigate('agri-risk')
+  regionCode.value = code
+}
+function policyDetail(id: string) {
+  policyCategory.value = policyCountry.value = 'all'
+  navigate('agri-risk')
+  policyId.value = id
+}
+const visibleModules = computed(() => modules.filter((m) => user.value?.actions.includes(m.action)))
+const canTeam = computed(() => !!user.value?.actions.includes('team'))
+const filtersKey = 'grainguard.filters.v8'
+function rememberFilters() {
+  if (!user.value) return
+  sessionStorage.setItem(
+    filtersKey,
+    JSON.stringify({
+      basis: basis.value,
+      region: regionCode.value,
+      ticker: marketTicker.value,
+      policy: policyId.value,
+      scope: scope.value,
+      category: policyCategory.value,
+      country: policyCountry.value,
+    }),
+  )
+}
+watch([basis, regionCode, marketTicker, policyId, scope, policyCategory, policyCountry], rememberFilters)
+function changeScope(next: 'mine' | 'team') {
+  if (scope.value === next || (next === 'team' && !canTeam.value)) return
+  selected.value = ''
+  workspace.value = undefined
+  scope.value = next
+  void refresh()
+}
+function useJudgment(item: Judgment) {
+  judgment.value = item
+  navigate('experiments')
+}
+const selectionKey = 'grainguard.selection.v3'
+const reportKey = 'grainguard.report.v3'
+const projectKey = 'grainguard.project.v3'
+const scenarioKey = 'grainguard.scenarios.v3'
+const scenarios = ref<Record<string, ScenarioInput>>({})
+function rememberScenario(input: ScenarioInput) {
+  if (!user.value || !current.value) return
+  scenarios.value[keyOf(current.value)] = input
+  sessionStorage.setItem(scenarioKey, JSON.stringify(scenarios.value))
+}
+function clearSelections() {
+  clearDraft()
+  sessionStorage.removeItem(filtersKey)
+  basis.value = marketTicker.value = regionCode.value = policyId.value = ''
+  policyCategory.value = policyCountry.value = 'all'
+  scope.value = 'mine'
+  judgment.value = undefined
+  pricingBasis.value = ''
+  sessionStorage.removeItem(pricingBasisKey)
+  sessionStorage.removeItem(reportKey)
+  sessionStorage.removeItem(selectionKey)
+  sessionStorage.removeItem(scenarioKey)
+  sessionStorage.removeItem(projectKey)
+  scenarios.value = {}
+}
+const presentationKey = 'grainguard.presentation.v3'
+const presentingKey = () => sessionStorage.getItem(presentationKey)
+watch(
+  selected,
+  (value) => {
+    if (value && user.value) sessionStorage.setItem(selectionKey, value)
+    else sessionStorage.removeItem(selectionKey)
+  },
+  { flush: 'sync' },
+)
+const presentation = ref(!!presentingKey()),
+  busy = ref(false),
+  error = ref('')
+const sessionKey = 'grainguard.employee.v3'
+const username = ref('')
+const password = ref('')
+const restoring = ref(true)
+const portalAvailable = ref(false)
+watch(
+  () => !restoring.value && !presentation.value && !user.value,
+  async (showLogin, _, onCleanup) => {
+    portalAvailable.value = false
+    if (!showLogin) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    const result = await v3<{ available: boolean }>('/session/portal', {
+      signal: controller.signal,
+      redirect: 'error',
+    }).catch(() => null)
+    if (!controller.signal.aborted) portalAvailable.value = result?.available === true
+  },
+)
+let generation = 0
+let workspaceRequest = 0
+let expiry = 0
+let expiryTimer = 0
+let navigation = 0
+function navigate(id: string, basisId = '') {
+  navigation++
+  if (!visibleModules.value.some((m) => Object.hasOwn(m.pages, id))) id = 'home'
+  if (id !== 'agri-risk') policyId.value = ''
+  if (id === 'pricing') {
+    pricingBasis.value = basisId
+    if (basisId) sessionStorage.setItem(pricingBasisKey, basisId)
+    else sessionStorage.removeItem(pricingBasisKey)
+  }
+  if (id === 'reports') reportId.value = sessionStorage.getItem(reportKey) || ''
+  page.value = id
+  if (location.hash !== '#' + id) {
+    if (!location.hash) history.replaceState(null, '', '#' + id)
+    else history.pushState(null, '', '#' + id)
+  }
+  window.scrollTo(0, 0)
+}
+// 离开定价页、更新授权或发起更新的刷新后，不执行旧跳转。
+async function pricingDestination() {
+  if (!canSell.value || !canResearch.value || page.value !== 'pricing') return
+  const g = generation,
+    route = navigation
+  const request = refresh()
+  const ticket = workspaceRequest
+  await request
+  if (g === generation && route === navigation && ticket === workspaceRequest && !error.value)
+    return workspace.value
+}
+async function designWithBasis(id: string) {
+  if (id && (await pricingDestination())) design('', undefined, id)
+}
+function designFromMonitor(id: string, region: string) {
+  const w = workspace.value
+  if (!w || !canSell.value) return
+  const basis = w.bases.find((b) => b.basis_id === id)
+  if (!basis || !region || !basis.product.regions.includes(region)) {
+    if (!window.confirm('监测地区或所选档位与可售目录不匹配。是否按保司目录重新选择投保地区和保障档位？'))
+      return
+    return design()
+  }
+  const draft = startDraft({ ...w, bases: [basis, ...w.bases.filter((b) => b !== basis)] })
+  draft.region = region
+  storeDraft(draft)
+  designRevision.value++
+  navigate('design')
+}
+function design(report = '', p?: Proposal, basisId?: string) {
+  if (!workspace.value || !canSell.value) return
+  storeDraft(startDraft(workspace.value, report, p, basisId))
+  designRevision.value++
+  navigate('design')
+}
+function open(p: Proposal, id = 'follow') {
+  selected.value = keyOf(p)
+  navigate(id)
+}
+function rememberReport(id: string) {
+  // 只在下次进入时读取，避免向研究页回传选择并触发再次加载。
+  if (user.value && id) sessionStorage.setItem(reportKey, id)
+}
+function viewReport(id: string) {
+  rememberReport(id)
+  navigate('reports')
+}
+function saved(p: Proposal) {
+  clearDraft()
+  update(p)
+  open(p)
+}
+function update(p: Proposal, h?: Handoff) {
+  const w = workspace.value
+  if (!w || (scope.value === 'mine' && p.actor_id !== user.value?.id)) return
+  // 先发出的工作台快照可能不含刚写入的建议书或回执。
+  workspaceRequest++
+  busy.value = false
+  error.value = ''
+  w.proposals = [p, ...w.proposals.filter((x) => keyOf(x) !== keyOf(p))]
+  if (h) w.handoffs = [h, ...w.handoffs.filter((x) => x.handoff_id !== h.handoff_id)]
+}
+async function refresh() {
+  const g = generation
+  const request = ++workspaceRequest
+  busy.value = true
+  error.value = ''
+  try {
+    const [data] = await Promise.all([
+      canSell.value ? v3<Workspace>('/workspace?scope=' + scope.value) : undefined,
+      monitor.value?.load(),
+    ])
+    if (g === generation && request === workspaceRequest) workspace.value = data
+  } catch (e) {
+    if (g === generation && request === workspaceRequest) {
+      workspace.value = undefined
+      error.value = (e as Error).message
+    }
+  } finally {
+    if (g === generation && request === workspaceRequest) busy.value = false
+  }
+}
+async function enter(mode: 'password' | 'portal' | 'restore', token = '') {
+  if (busy.value) return
+  const restore = mode === 'restore'
+  const g = ++generation
+  busy.value = true
+  error.value = ''
+  try {
+    const pending = restore
+      ? restoreSession(token)
+      : mode === 'portal'
+        ? portalSignIn()
+        : signIn(username.value, password.value)
+    password.value = ''
+    const response = await pending
+    if (g !== generation) return
+    username.value = ''
+    const previousProject = sessionStorage.getItem(projectKey)
+    const project = response.user.project_ids[0]
+    if (!project || !response.user.actions.includes('read')) throw new SessionError(403)
+    bindSession(response.token, project)
+    if (!restore || previousProject !== response.user.id + '@' + project) clearSelections()
+    sessionStorage.setItem(projectKey, response.user.id + '@' + project)
+    if (!restore) {
+      sessionStorage.removeItem(presentationKey)
+      sessionStorage.setItem(sessionKey, response.token)
+    }
+    if (g !== generation) return
+    expiry = Date.parse(response.expires_at)
+    if (!Number.isFinite(expiry) || expiry <= Date.now()) return expire()
+    expiryTimer = window.setTimeout(expire, expiry - Date.now())
+    user.value = response.user
+    const filters = JSON.parse(sessionStorage.getItem(filtersKey) || '{}')
+    basis.value = filters.basis || ''
+    regionCode.value = filters.region || ''
+    marketTicker.value = filters.ticker || ''
+    policyId.value = filters.policy || ''
+    policyCategory.value = filters.category || 'all'
+    policyCountry.value = filters.country || 'all'
+    scope.value = canTeam.value && filters.scope === 'team' ? 'team' : 'mine'
+    if (!canSell.value) {
+      clearDraft()
+      sessionStorage.removeItem(selectionKey)
+      sessionStorage.removeItem(scenarioKey)
+    } else if (restore) {
+      scenarios.value = JSON.parse(sessionStorage.getItem(scenarioKey) || '{}') || {}
+    }
+    selected.value = restore && canSell.value ? sessionStorage.getItem(selectionKey) || '' : ''
+    navigate(location.hash.slice(1) || 'home', restore ? sessionStorage.getItem(pricingBasisKey) || '' : '')
+    await refresh()
+  } catch (e) {
+    if (g !== generation) return
+    reset()
+    error.value = restore
+      ? '无法恢复会话，请重新登录。'
+      : e instanceof SessionError ? e.message : '登录服务暂不可用，请稍后重试。'
+  } finally {
+    if (g === generation) busy.value = restoring.value = false
+  }
+}
+function reset() {
+  generation++
+  clearTimeout(expiryTimer)
+  expiry = 0
+  bindSession('')
+  sessionStorage.removeItem(sessionKey)
+  clearSelections()
+  if (presentation.value) sessionStorage.setItem(presentationKey, 'locked')
+  else sessionStorage.removeItem(presentationKey)
+  user.value = workspace.value = undefined
+  username.value = password.value = ''
+  reportId.value = selected.value = error.value = ''
+  busy.value = restoring.value = false
+  page.value = 'home'
+  history.replaceState(null, '', '#home')
+  if (document.fullscreenElement) void document.exitFullscreen()
+}
+async function logout() {
+  const pending = revokeSession()
+  reset()
+  const g = generation
+  try {
+    await pending
+  } catch {
+    if (g === generation) error.value = '本机已退出，无法确认服务端会话是否已注销。请联系管理员。'
+  }
+}
+function expire() {
+  reset()
+  error.value = '登录已失效，请重新登录。'
+}
+function checkExpiry() {
+  if (expiry && Date.now() >= expiry) expire()
+}
+function hideCachedPage(event: PageTransitionEvent) {
+  if (event.persisted) document.documentElement.style.visibility = 'hidden'
+}
+function restoreCachedPage(event: PageTransitionEvent) {
+  if (event.persisted) location.reload()
+}
+function present() {
+  if (!current.value) return
+  sessionStorage.setItem(presentationKey, keyOf(current.value))
+  presentation.value = true
+  window.scrollTo(0, 0)
+  document.documentElement.requestFullscreen?.().catch(() => {})
+}
+function close() {
+  sessionStorage.removeItem(presentationKey)
+  presentation.value = false
+  if (document.fullscreenElement) void document.exitFullscreen()
+}
+function readHash() {
+  if (!user.value || presentation.value) return
+  navigate(location.hash.slice(1) || 'home')
+}
+onMounted(() => {
+  document.title = '穗安 · 玉米价格险'
+  window.addEventListener('hashchange', readHash)
+  window.addEventListener('session-ended', expire)
+  document.addEventListener('visibilitychange', checkExpiry)
+  window.addEventListener('pagehide', hideCachedPage)
+  window.addEventListener('pageshow', restoreCachedPage)
+  const token = sessionStorage.getItem(sessionKey)
+  if (token) void enter('restore', token)
+  else reset()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('hashchange', readHash)
+  clearTimeout(expiryTimer)
+  window.removeEventListener('session-ended', expire)
+  document.removeEventListener('visibilitychange', checkExpiry)
+  window.removeEventListener('pagehide', hideCachedPage)
+  window.removeEventListener('pageshow', restoreCachedPage)
+})
 </script>
 
 <template>
-<div class="gg">
- <div v-if="booting" class="gg-boot"><span class="gg-spinner"/><strong>正在连接保单业务工作台…</strong></div>
- <div v-else-if="!user" class="gg-login">
-  <section class="gg-login-story"><a class="gg-brand gg-login-brand" href="#"><span><Icon name="grain" :size="27"/></span><div><strong>GrainGuard<span>穗安</span></strong><small>玉米保险业务平台</small></div></a><div class="gg-login-story-main"><span class="gg-overline">数据判断，连接保障兑现</span><h1>看清玉米态势，<br/>把保障送到田间。</h1><p>从供需行情形成判断，帮助业务员代办投保，<br class="gg-desktop-only"/>连接保险方对冲和农户赔付兑现。</p><div class="gg-login-flow"><div v-for="(m,i) in modules.filter(m=>m.id!=='decision')" :key="m.id"><span>0{{ i+1 }}</span><Icon :name="m.icon" :size="21"/><strong>{{ m.label }}</strong></div></div></div><div class="gg-login-foot"><span>以保单为核心 · 以业务事实为依据</span><span>GRAIN INSURANCE OPERATIONS</span></div><div class="gg-orbit gg-orbit-one"/><div class="gg-orbit gg-orbit-two"/></section>
-  <section class="gg-login-panel"><div class="gg-login-form"><span class="gg-login-sandbox"><i/>保单业务 · 统一身份认证</span><h2>登录保单业务工作台</h2><p>从玉米态势开始，按实际授权办理投保与履约。</p><form @submit.prevent="login"><label class="gg-field"><span>账号</span><input v-model="username" aria-label="账号" autocomplete="username" placeholder="请输入业务账号" required :disabled="loginBusy"/></label><label class="gg-field"><span>密码</span><input v-model="password" aria-label="密码" autocomplete="current-password" type="password" placeholder="请输入登录密码" required :disabled="loginBusy"/></label><div v-if="loginError" class="gg-error" role="alert"><Icon name="warning" :size="17"/>{{ loginError }}</div><button type="submit" class="gg-btn gg-btn-primary gg-login-submit" :disabled="loginBusy"><span v-if="loginBusy" class="gg-spinner"/>{{ loginBusy?'正在登录…':'登录' }}<Icon v-if="!loginBusy" name="arrow" :size="18"/></button></form><div class="gg-login-note"><Icon name="risk" :size="17"/><span>请使用已分配的业务账号登录，系统按岗位和项目授权开放操作。</span></div></div><span class="gg-login-version">GrainGuard · 统一保单业务工作台 V3.0</span></section>
- </div>
- <div v-else class="gg-shell" :class="{'gg-menu-open':mobileMenu,'gg-customer':user.role==='customer'}">
-  <button v-if="mobileMenu" class="gg-menu-scrim" aria-label="关闭导航" @click="mobileMenu=false"/>
-  <aside class="gg-sidebar"><a class="gg-brand" href="#decision" :aria-label="user.role==='customer'?'我的投保申请':'玉米态势首页'" @click.prevent="navigate(user.role==='customer'?'applications':'decision')"><span><Icon name="grain" :size="27"/></span><div><strong>GrainGuard<span>穗安</span></strong><small>玉米保险业务平台</small></div></a><div class="gg-sidebar-caption">{{ user.role==='customer'?'投保资料提交':'保单业务工作台' }}<span>POLICY OPERATIONS</span></div>
-   <nav v-if="user.role!=='customer'" data-testid="module-nav" class="gg-module-nav" aria-label="功能模块"><button v-for="m in modules" :key="m.id" :class="{active:moduleId===m.id}" :aria-label="m.label" :aria-current="moduleId===m.id?'page':undefined" @click="changeModule(m.id)"><Icon :name="m.icon" :size="21"/><div><strong>{{ m.label }}</strong><small>{{ m.subtitle }}</small></div><span class="gg-nav-active-dot"/></button></nav>
-   <nav v-else class="gg-module-nav" aria-label="投保服务"><button :class="{active:page==='applications'}" @click="navigate('applications')"><Icon name="policy"/><strong>我的投保申请</strong></button><button :class="{active:page==='policies'}" @click="navigate('policies')"><Icon name="file"/><strong>我的保单与进度</strong></button></nav>
-   <div class="gg-sidebar-project"><div><Icon name="building" :size="18"/><span>当前项目</span></div><strong>{{ workspace?.projects[0]?.name || '黑龙江玉米保障项目' }}</strong><small>PRJ-001 · 固定产品版本</small></div><div class="gg-sidebar-bottom"><span class="gg-avatar">{{ (user.display_name||user.name||user.username).slice(0,1) }}</span><div><strong>{{ user.display_name||user.name||user.username }}</strong><small>{{ label(user.role) }} · 已认证</small></div><button class="gg-icon-btn" aria-label="退出登录" title="退出登录" @click="logout"><Icon name="logout" :size="18"/></button></div>
-  </aside>
-  <div class="gg-workspace"><header class="gg-topbar"><div class="gg-breadcrumb"><button class="gg-icon-btn gg-mobile-menu" aria-label="打开功能导航" @click="mobileMenu=true"><Icon name="menu"/></button><span>保单业务工作台</span><Icon name="chevron" :size="13"/><strong>{{ user.role==='customer'?'投保服务':activeModule.label }}</strong></div><div class="gg-topbar-actions"><span class="gg-business-date"><Icon name="calendar" :size="15"/>{{ (workspace?.as_of||'').slice(0,10) || '业务日期待同步' }}</span><button class="gg-top-refresh" :disabled="loading" aria-label="刷新业务数据" @click="loadWorkspace"><Icon name="refresh" :size="17" :class="{'gg-spin':loading}"/></button><span class="gg-top-mode"><i/>业务运行</span><span class="gg-top-avatar" :title="String(user.name||user.username)">{{ label(user.role) }}</span></div></header>
-   <main class="gg-main"><div class="gg-page-heading"><div><span class="gg-overline">{{ user.role==='customer'?'CLIENT APPLICATION':`WORKSPACE / ${moduleId.toUpperCase()}` }}</span><h1>{{ user.role==='customer'?(page==='policies'?'我的保单与进度':'我的投保申请'):pageTitle }}</h1><p>{{ user.role==='customer'?'提交本人或授权成员资料，查看受理与保障进度。':descriptions[page] }}</p></div><label v-if="user.role!=='customer'" class="gg-project-select"><Icon name="building" :size="17"/><select v-model="projectId" aria-label="当前项目" @change="workspace=null;selectedDecision=null;contextVersion++;loadWorkspace()"><option v-for="p in workspace?.projects||[{id:'PRJ-001',name:'黑龙江玉米价格保障示范项目'}]" :key="p.id" :value="p.id">{{ p.name }}</option></select><Icon name="down" :size="14"/></label></div>
-    <nav v-if="user.role!=='customer'" class="gg-page-nav" data-testid="page-nav" aria-label="模块页面"><button v-for="(p,i) in activeModule.pages" :key="p.id" :class="{active:page===p.id}" :aria-label="p.label" :aria-current="page===p.id?'page':undefined" @click="navigate(p.id)"><span>0{{ i+1 }}</span>{{ p.label }}<b v-if="p.id==='applications'&&workspace?.applications.filter(a=>a.status==='submitted').length">{{ workspace.applications.filter(a=>a.status==='submitted').length }}</b></button></nav>
-    <div class="gg-mode-banner"><Icon name="info" :size="17"/><span><strong>项目资料与业务台账。</strong> 按当前项目查看市场、区域风险及办理进度。</span><span v-if="workspace" class="gg-sync-state"><i/>服务端已同步 · v{{ workspace.revision }}</span></div>
-    <div v-if="notice" class="gg-success-note" role="status"><Icon name="check" :size="17"/><span>{{ notice }}</span><button class="gg-icon-btn" aria-label="关闭成功提示" @click="notice=''"><Icon name="close" :size="16"/></button></div>
-    <div v-if="loadError" class="gg-error" role="alert"><Icon name="warning" :size="18"/><span>{{ loadError }}</span><button class="gg-text-btn" @click="loadWorkspace">重新加载</button></div>
-    <div v-if="!workspace&&loading" class="gg-loading gg-main-loading"><span class="gg-spinner"/><strong>正在读取项目与业务记录…</strong></div>
-    <template v-if="workspace">
-     <div v-if="selectedDecision&&user.role==='operator'" class="gg-decision-saved" role="status"><span class="gg-task-icon"><Icon name="check" :size="19"/></span><div><strong>业务判断已记录 · {{ label(selectedDecision.disposition) }}</strong><p>{{ selectedDecision.reason }}<small>人工判断参考，不替代正式核保。</small></p></div><button v-if="selectedDecision.disposition==='proceed'" class="gg-btn gg-btn-primary" data-testid="decision-enroll" @click="enrollFromDecision(selectedDecision)">带入投保申请<Icon name="arrow" :size="15"/></button><button class="gg-icon-btn" aria-label="收起业务判断提示" @click="selectedDecision=null"><Icon name="close" :size="16"/></button></div>
-     <div v-if="['risk','research'].includes(moduleId)" class="gg-scenario-entry"><span><Icon name="spark" :size="16"/>在同一责任快照下，比较价格冲击与回款时点</span><button class="gg-text-btn" @click="scenarioOpen=true">业务情景比较<Icon name="arrow" :size="14"/></button></div>
-     <DecisionModule v-if="moduleId==='decision'&&user.role!=='customer'" :key="`${projectId}-${user.id}`" :project-id="projectId" :region="String(workspace.projects[0]?.region||'')" :page="page" :user="user" :decision-records="(workspace.decision_records as BusinessRecord[])||[]" :workspace="workspace" @task="taskClicked" @record="recordDecision" @enroll="enrollFromDecision" @navigate="navigate"/>
-     <BusinessModule v-else-if="moduleId==='business' || user.role==='customer'" :workspace="workspace" :page="page" :user="user" @action="openCommand" @select="selectRecord" @navigate="navigate" @task="taskClicked" @import="batchImport=true"/>
-     <ResearchModule v-else-if="moduleId==='research'" :key="`${projectId}-${user.id}`" :page="page" :user="user" :project-id="projectId" @reference="referenceReport"/>
-     <RiskModule v-else-if="moduleId==='risk'" :workspace="workspace" :page="page" :user="user" @action="openCommand" @select="selectRecord" @navigate="navigate"/>
-     <SettlementModule v-else :workspace="workspace" :page="page" :user="user" @action="openCommand" @select="selectRecord" @report="downloadProject"/>
-    </template><footer class="gg-footer"><span>GrainGuard · 每一笔业务，都有清晰依据</span><span v-if="workspace">业务快照 {{ date(workspace.as_of) }} · 服务端持久化</span></footer>
-   </main>
+  <div class="gg v3">
+    <main v-if="restoring" class="v-empty">正在恢复会话…</main>
+    <main v-else-if="presentation" class="v-present">
+      <header class="v-row">
+        <div class="v-logo">
+          <Icon name="grain" />
+          穗安 · 玉米价格险
+        </div>
+        <div class="v-actions">
+          <button class="v-btn" :disabled="paper?.verification !== 'ready'" @click="printProposal">
+            打印建议书</button
+          ><button class="v-btn" @click="close">退出讲解</button>
+        </div>
+      </header>
+      <div v-if="user && canSell && current && keyOf(current) === presentingKey()" class="v-split">
+        <ProposalV3 ref="paper" :proposal="current" :archived="archived" show />
+        <ScenarioV3
+          :key="keyOf(current)"
+          :proposal="current"
+          :initial="scenarios[keyOf(current)]"
+          @change-scenario="rememberScenario"
+          show
+        />
+      </div>
+      <p v-else>本次建议书不可用，请退出讲解后重新选择。</p>
+    </main>
+    <main v-else-if="!user" class="gg-login">
+      <section class="gg-login-story">
+        <div class="gg-brand gg-login-brand">
+          <span><Icon name="grain" :size="27" /></span>
+          <div><strong>GrainGuard<span>穗安</span></strong><small>玉米价格险</small></div>
+        </div>
+        <div class="gg-login-story-main">
+          <h1>跟踪玉米行情，<br />设计保障方案。</h1>
+          <div class="gg-login-flow">
+            <div v-for="(m, i) in modules" :key="m.title">
+              <span>0{{ i + 1 }}</span><Icon :name="m.icon" :size="21" /><strong>{{ m.title }}</strong>
+            </div>
+          </div>
+        </div>
+        <div class="gg-orbit gg-orbit-one" />
+        <div class="gg-orbit gg-orbit-two" />
+      </section>
+      <section class="gg-login-panel">
+        <div class="gg-login-form">
+          <h2>员工登录</h2>
+          <p>使用员工账号登录玉米价格险工作台。</p>
+          <form method="post" @submit.prevent="enter('password')">
+            <label class="gg-field">
+              <span>员工账号</span>
+              <input v-model="username" name="username" autocomplete="username" autocapitalize="none"
+                spellcheck="false" maxlength="80" required :disabled="busy" />
+            </label>
+            <label class="gg-field">
+              <span>密码</span>
+              <input v-model="password" name="password" type="password" autocomplete="current-password"
+                maxlength="200" required :disabled="busy" />
+            </label>
+            <div v-if="error" class="gg-error" role="alert"><Icon name="warning" :size="17" />{{ error }}</div>
+            <button type="submit" class="gg-btn gg-btn-primary gg-login-submit" :disabled="busy">
+              {{ busy ? '正在登录…' : '登录' }}<Icon name="arrow" :size="18" />
+            </button>
+            <button v-if="portalAvailable" type="button" class="gg-btn gg-login-submit"
+              :disabled="busy" @click="enter('portal')">通过员工门户登录</button>
+          </form>
+        </div>
+      </section>
+    </main>
+    <div v-else class="shell">
+      <aside class="shell-side">
+        <a class="shell-brand" href="#home" @click.prevent="navigate('home')"
+          ><Icon name="grain" :size="27" /><b>穗安</b><span>玉米价格险</span></a
+        >
+        <nav aria-label="主导航" data-testid="module-nav">
+          <button
+            v-for="m in visibleModules"
+            :key="m.title"
+            :aria-current="active === m ? 'page' : undefined"
+            @click="navigate(Object.keys(m.pages)[0])"
+          >
+            <Icon :name="m.icon" />{{ m.title }}
+          </button>
+        </nav>
+      </aside>
+      <main class="v-main shell-main">
+        <header class="shell-top">
+          <nav aria-label="页面导航" data-testid="page-nav">
+            <button
+              v-for="(label, id) in active.pages"
+              :key="id"
+              :aria-current="page === id ? 'page' : undefined"
+              @click="navigate(String(id))"
+            >
+              {{ label }}
+            </button>
+          </nav>
+          <div>
+            <span><Icon name="building" :size="15" />{{ user.organization }}</span>
+            <span v-if="user.display_name">{{ user.display_name }}</span>
+            <button aria-label="退出登录" title="退出登录" @click="logout">
+              <Icon name="logout" :size="17" />
+            </button>
+          </div>
+        </header>
+        <p v-if="error" class="v-warn" role="alert">
+          {{ error }} <button class="v-link" @click="refresh">重新加载</button>
+        </p>
+        <template v-if="page === 'home'">
+          <MonitorV6
+            ref="monitor"
+            :workspace="workspace"
+            :can-sell="canSell"
+            :can-research="canResearch"
+            :busy="busy"
+            :business-error="!!error"
+            :can-team="canTeam"
+            :scope="scope"
+            @scope="changeScope"
+            v-model:basis="basis"
+            v-model:region-code="regionCode"
+            @navigate="navigate"
+            @design="designFromMonitor"
+            @judgment="useJudgment"
+            @open="open"
+            @refresh="refresh"
+            @market="marketDetail"
+            @region="regionDetail"
+            @policy="policyDetail"
+          />
+          <PlanFinder
+            v-if="workspace && canSell"
+            home
+            :workspace="workspace"
+            :current="current"
+            :actions="user.actions"
+            :scope="scope"
+            @scope="changeScope"
+            @open="open"
+            @create="design()"
+            @all="navigate('follow')"
+          />
+        </template>
+        <DataCenter v-else-if="page === 'data'" :can-research="canResearch" />
+        <PricingV6
+          v-else-if="page === 'pricing' && canResearch"
+          :project-id="user.project_ids[0]"
+          :selection-id="pricingBasis || undefined"
+          :can-research="canResearch"
+          :can-sell="canSell"
+          :employee-id="user.id"
+          :can-publish="user.actions.includes('publish')"
+          @design="designWithBasis"
+        />
+        <DecisionModule
+          v-else-if="['decision', 'futures', 'agri-risk'].includes(page)"
+          :page="page"
+          :project-id="user.project_ids[0]"
+          :region="workspace?.product?.regions[0] || ''"
+          :initial-ticker="marketTicker"
+          :basis-id="basis"
+          @judgment="useJudgment"
+          @ticker="marketTicker = $event"
+          @region="regionCode = $event"
+          :initial-region="regionCode"
+          :initial-policy="policyId"
+          v-model:policy-category="policyCategory"
+          v-model:policy-country="policyCountry"
+          :can-sell="canSell"
+          :can-research="canResearch"
+          @navigate="navigate"
+        />
+        <ResearchV3
+          v-else-if="page === 'reports' || page === 'experiments'"
+          :page="page"
+          :project-id="user.project_ids[0]"
+          :report-id="reportId"
+          :can-team="canTeam"
+          :judgment="judgment"
+          :can-research="canResearch"
+          @selected-report="rememberReport"
+          @navigate="navigate"
+        />
+        <div v-else-if="!workspace || !canSell" class="v-card">
+          {{ busy ? '正在读取业务记录…' : '业务记录暂不可用，请重新加载。' }}
+        </div>
+        <DesignV3
+          v-else-if="page === 'design'"
+          :key="designRevision"
+          :workspace="workspace"
+          :actions="user.actions"
+          @view-report="viewReport"
+          :can-research="canResearch"
+          @view-selection="(id: string) => navigate('pricing', id)"
+          @refresh="refresh"
+          @saved="saved"
+          @open="open"
+          @follow="navigate('follow')"
+          @reset="design()"
+        />
+        <template v-else>
+          <PlanFinder
+            :workspace="workspace"
+            :current="current"
+            :actions="user.actions"
+            :scope="scope"
+            @scope="changeScope"
+            @open="(p) => open(p, page)"
+            @create="design()"
+          >
+            <section v-if="!current" class="v-card">
+              <h2>请选择本次要查看的建议书</h2>
+              <p>核对建议书编号与版本后再开始讲解或办理交接。</p>
+            </section>
+            <template v-else-if="page === 'show'">
+              <div class="v-row">
+                <p>调节假设均价不会改版。变更保障量需重新询价并保存新版本。</p>
+                <button class="v-btn primary" @click="present">全屏讲解</button>
+              </div>
+              <div class="v-split">
+                <ProposalV3 :proposal="current" :archived="archived" show />
+                <ScenarioV3
+                  :key="keyOf(current)"
+                  :proposal="current"
+                  :initial="scenarios[keyOf(current)]"
+                  @change-scenario="rememberScenario"
+                />
+              </div>
+            </template>
+            <FollowV3
+              v-else
+              :key="keyOf(current)"
+              :workspace="workspace"
+              :proposal="current"
+              :actions="user.actions"
+              :employee-id="user.id"
+              :can-research="canResearch"
+              @view-selection="(id: string) => navigate('pricing', id)"
+              :receipts="page === 'receipts'"
+              @refresh="refresh"
+              @revise="design('', current)"
+              @present="present"
+              @update="update"
+              @navigate="navigate"
+            />
+          </PlanFinder>
+        </template>
+      </main>
+    </div>
   </div>
- </div>
- <Teleport to="body"><div v-if="record&&selected" class="gg gg-drawer-overlay" @click.self="selected=null"><section class="gg-drawer" role="dialog" aria-modal="true" :aria-label="`${entityNames[selected.type]}详情`"><header class="gg-drawer-header"><div><span class="gg-overline">{{ entityNames[selected.type] }} / v{{ record.version }}</span><h2>{{ record.name || record.policy_no || record.insured_name || entityNames[selected.type] }}</h2><small>{{ record.id }}</small></div><button class="gg-icon-btn" aria-label="关闭业务详情" @click="selected=null"><Icon name="close"/></button></header><div class="gg-drawer-body"><div class="gg-drawer-status"><span class="gg-badge" :class="`gg-${tone(record.status)}`"><i/>{{ label(record.status) }}</span><span class="gg-chip">业务记录</span></div><div v-if="recordActions.length" class="gg-detail-actions"><button v-for="a in recordActions" :key="a.id" class="gg-btn" :class="{'gg-btn-primary':a.primary}" @click="openCommand(a.id,record)">{{ a.label }}<Icon v-if="a.primary" name="arrow" :size="14"/></button></div><p v-else class="gg-note">当前状态及授权下没有可办理操作，可查阅记录与关联业务。</p><dl class="gg-detail-facts"><div v-for="[key,value] in facts" :key="key"><dt>{{ fieldLabels[key] }}</dt><dd>{{ factValue(key,value) }}</dd></div></dl>
-  <section v-if="record.pending_change" class="gg-detail-section"><h3>待复核的保单变更</h3><dl class="gg-facts"><div v-for="(value,key) in (record.pending_change as Record<string,unknown>)" :key="key"><dt>{{ fieldLabels[key]||key }}</dt><dd>{{ typeof value==='object'?printable(value):factValue(key,value) }}</dd></div></dl></section>
-  <section v-if="record.product_snapshot" class="gg-detail-section"><h3>条款与产品快照</h3><p class="gg-formula">{{ (record.product_snapshot as Record<string,unknown>).formula }}</p><dl class="gg-facts"><div><dt>批准版本</dt><dd>{{ (record.product_snapshot as Record<string,unknown>).version }}</dd></div><div><dt>免赔额</dt><dd>{{ fmt((record.product_snapshot as Record<string,unknown>).deductible_per_ton) }} 元/吨</dd></div><div><dt>每吨赔付上限</dt><dd>{{ fmt((record.product_snapshot as Record<string,unknown>).payout_cap_per_ton) }} 元/吨</dd></div></dl></section>
-  <section v-for="key in ['materials','fixing_dates','expected_dates','missing_dates','policy_ids']" v-show="Array.isArray(record[key])&&(record[key] as unknown[]).length" :key="key" class="gg-detail-section"><h3>{{ fieldLabels[key] }}</h3><div class="gg-tag-list"><span v-for="item in (record[key] as unknown[])" :key="String(item)" class="gg-chip">{{ item }}</span></div></section>
-  <RecordTable v-if="recordObservations.length" title="逐日采价记录" :records="recordObservations" :columns="observationCols" :selectable="false" :searchable="false"/>
-  <section v-if="selected.type==='batch'&&Array.isArray(record.rows)" class="gg-detail-section"><h3>逐户校验结果</h3><div v-for="row in (record.rows as ImportRow[])" :key="row.row" class="gg-preview-row"><span class="gg-badge" :class="row.valid?'gg-success':'gg-danger'">第{{ row.row }}行</span><span>{{ row.values.insured_name }} · {{ row.errors.join('；')||'校验通过' }}</span></div></section>
-  <section v-if="related.length" class="gg-detail-section"><h3>关联业务档案<span class="gg-counter">{{ related.length }}</span></h3><button v-for="link in related" :key="link.record.id" class="gg-related-link" @click="selectRecord(link.type,link.record)"><span class="gg-task-icon"><Icon :name="link.type==='payment'?'settlement':'file'" :size="17"/></span><div><strong>{{ entityNames[link.type] }} · {{ link.record.name||link.record.insured_name||label(link.record.kind)||'' }}</strong><small>{{ link.record.id }}</small></div><span class="gg-badge" :class="`gg-${tone(link.record.status)}`">{{ label(link.record.status) }}</span><Icon name="chevron" :size="14"/></button></section>
-  <details v-if="Array.isArray(record.history)&&record.history.length" class="gg-query-advanced"><summary>查看历史责任版本</summary><pre class="gg-json">{{ printable(record.history) }}</pre></details>
- </div><footer class="gg-drawer-foot"><Icon name="risk" :size="15"/><span>当前记录来自服务端 · {{ record.id }} · v{{ record.version }}</span></footer></section></div></Teleport>
- <CommandDialog v-if="form" :form="form" :busy="formBusy" :error="formError" @close="form=null" @submit="submitCommand"/>
- <BatchImport v-if="batchImport" :project-id="projectId" @close="batchImport=false" @snapshot="applySnapshot"/>
- <ScenarioDialog v-if="scenarioOpen&&workspace" :project-id="projectId" :guarantee-price="Number(workspace.product.guarantee_price||2400)" @close="scenarioOpen=false"/>
-</div>
 </template>
