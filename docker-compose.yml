@@ -3,6 +3,7 @@ services:
     build: ./backend
     image: corn-insurance-backend:latest
     pull_policy: never
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
     env_file:
       - path: .env
         required: false
@@ -14,6 +15,7 @@ services:
       DATA_END_DATE: "2026-10-23"
       COMPARISON_STORE_DIR: /data/comparison
       MODEL_STORE_DIR: /data/models
+      PRICING_SERVICE_URL: http://127.0.0.1:18080
       PRICE_STORE_DIR: /data/price
       COMPARISON_DATA_MODE: measured
       CORS_ORIGINS: http://localhost:5173,http://frontend:8080
@@ -25,7 +27,17 @@ services:
       timeout: 3s
       retries: 5
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+  pricing:
+    image: corn-insurance-pricing:v261220
+    pull_policy: never
+    network_mode: service:backend
+    depends_on:
+      backend:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
   frontend:
     build: ./frontend
     image: corn-insurance-frontend:latest
@@ -34,4 +46,4 @@ services:
       backend:
         condition: service_healthy
     ports:
-      - "5173:8080"
+      - "127.0.0.1:5173:8080"

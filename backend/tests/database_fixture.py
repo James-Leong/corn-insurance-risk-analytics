@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from pathlib import Path
 
 from app.platform.schema import projection_tables
 
@@ -51,4 +52,5 @@ def create_test_schema(path):
         columns = ["`id` TEXT PRIMARY KEY"] + [f"`{key}` {kind}" for key, kind in fields.items()]
         columns += ["origin_type TEXT NOT NULL", "seed_batch TEXT", "payload TEXT NOT NULL"]
         connection.execute(f"CREATE TABLE `{table}` (" + ", ".join(columns) + ")")
+    connection.raw.executescript(Path(__file__).with_name("v8_fixture.sql").read_text("utf-8"))
     connection.close()
