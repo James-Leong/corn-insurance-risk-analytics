@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import test from 'node:test'
 import { chromium } from 'playwright'
-import { cleanPayload, credentials, failureCode, id, origin, request, round, submitLogin } from './v8-support.mjs'
+import {
+  cleanPayload, credentials, employee, failureCode, id, origin, planPath, product, proposal,
+  quote, request, round, submitLogin,
+} from './v8-support.mjs'
 import { fixture, isolatedScenario } from './v8-fixtures.mjs'
 
 let dir = process.env.V8_SCREENSHOTS
@@ -102,7 +105,7 @@ test('员工凭账密登录，拒绝错密和客户账号，刷新恢复会话�
   assert.equal(await page.getByTestId('module-nav').count(), 0)
 })
 
-async function open(browser, t, scope) {
+async function open(browser, t, scope, hash = '') {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
   page.setDefaultTimeout(15000)
   const errors = []
@@ -135,12 +138,13 @@ async function open(browser, t, scope) {
     await Promise.all(pending)
     assert.deepEqual(errors, [])
   })
-  await page.goto(origin)
+  await page.goto(origin + hash)
   const response = await submitLogin(page, credentials(scope === 'sales' ? 'sales' : 'operator'))
   const { user } = await body(response)
   assert.ok(user.actions.includes(scope))
   if (scope === 'sales') assert.ok(!user.actions.includes('research'))
-  await page.locator('.monitor[aria-busy=false] .focus-price strong').waitFor()
+  if (hash === '#show') await page.getByRole('heading', { name: '建议书台账' }).waitFor()
+  else await page.locator('.monitor[aria-busy=false] .focus-price strong').waitFor()
   const text = await page.locator('body').innerText()
   assert.ok(!/模拟授权岗位|演示账号|联调选项|客户登录|农户登录|旧产品/.test(text))
   return page
@@ -517,56 +521,213 @@ async function advisedDesign(page, version, t) {
   return plan
 }
 
-async function customerView(page, plan) {
-  await page.locator('.v-paper').waitFor()
-  const text = await page.locator('body').innerText()
-  assert.ok(text.includes(plan.proposal_id))
-  assert.match(text, /3,000/)
-  assert.match(text, /2,250/)
-  assert.ok(!/模型参考|CRM-|选档理由|待核实费用|内部成本|参考差额|交接流水|保司客户引用|记录意向|转保司投保|退出登录/.test(text))
-  assert.ok(!text.includes(plan.selection_id))
-  assert.doesNotMatch(text, /推荐方案|备选方案|选档回顾|最低情景赔款|含费参考|保费预算|排序规则/)
-  assert.doesNotMatch(text, /已锁价|未锁价|保费优先|保障优先|预计产量|种植面积|成本缺口|五日预测/)
-  const content = text.replaceAll(plan.proposal_id, '')
-  assert.doesNotMatch(content, /\b(?:180|108|2,?150|2,?221\.31|2,?208\.8)\b/)
-  if (plan.reason) assert.ok(!text.includes(plan.reason))
+const money = n => n.toLocaleString('zh-CN')
+const planKey = plan => plan.proposal_id + ' · V' + plan.version
+
+async function assertCurrent(page, plan) {
+  const finder = page.locator('.finder')
+  assert.equal(await finder.getAttribute('data-current'), planKey(plan))
+  assert.ok(await page.getByTestId('follow-identity').isVisible())
+}
+
+async function openPlan(page, plan) {
+  const finder = page.locator('.finder')
+  await finder.getByRole('searchbox').fill(planKey(plan))
+  await click(finder, '打开 ' + planKey(plan))
+  await assertCurrent(page, plan)
+}
+
+async function customerView(page, plan, print = false) {
+  const paper = page.locator('.v-paper')
+  const trial = page.getByTestId('farmer-trial')
+  await (print ? paper : trial.getByTestId('farmer-payout')).waitFor()
+  assert.ok(await (print ? trial : paper).isHidden())
+  const body = page.locator('body')
+  const text = await body.innerText()
+  assert.ok(text.includes(money(plan.quote.premium)))
+  assert.ok(text.includes(money(plan.quote.guarantee_price)))
+  if (print) {
+    assert.ok(text.includes(planKey(plan)))
+    const row = plan.comparison.rows.find(r => r.quote_id === plan.quote.quote_id)
+    assert.ok(text.includes('合同均价 ' + money(plan.comparison.settlement_price) + ' 元/吨'))
+    assert.ok(text.includes('× ' + row.insured_tons + ' = ' + money(row.payout) + ' 元'))
+    assert.equal(await page.locator('dialog:visible').count(), 0)
+    assert.ok(!/退出讲解|查看合同采价记录|查看每日价格|合同采价明细|假设粮站收购价|打印原建议书/.test(text))
+  } else {
+    assert.ok(!text.includes(plan.proposal_id))
+    assert.equal(await page.locator('.shell, .finder, .follow, .transfer, .gg-login, dialog').count(), 0)
+    assert.ok(!/建议书台账|建议书版本|原方案比较|员工账号/.test(text))
+    assert.equal(await page.locator('.v-present').count(), 1)
+  }
+  assert.ok(!/模型参考|CRM-|选档理由|待核实费用|内部成本|参考差额|交接流水|保司客户引用|记录意向|转保司投保|退出登录|刷新办理进度|保司回传/.test(text))
+  const accessible = print ? text : await body.ariaSnapshot()
+  if (!print) assert.ok(!accessible.includes(plan.proposal_id))
+  for (const value of [plan.selection_id, plan.actor_id, plan.reason, plan.customer_ref, plan.handoff_id,
+    plan.quote.quote_id, plan.quote.official_quote_id, plan.customerLabel, plan.eventId]) {
+    if (value) assert.ok(!text.includes(value) && !accessible.includes(value), 'Internal information in customer view')
+  }
+  assert.ok(!/推荐方案|备选方案|选档回顾|最低情景赔款|含费参考|保费预算|排序规则/.test(text))
+  const content = print ? text.replace('未计锁价合同及生产成本。', '') : text
+  assert.ok(!/已锁价|未锁价|保费优先|保障优先|预计产量|种植面积|成本缺口|五日预测|生产成本/.test(content))
+  // 2,150 也是 2,250 档的预设均价，只排除该按钮的文本。
+  if (plan.quote.guarantee_price === 2250) {
+    const [preset] = await trial.locator('[data-testid=farmer-preset][data-price="2150"]').allInnerTexts()
+    const values = print ? text.replace(plan.proposal_id, '') : text.replace(preset ?? '', '')
+    assert.ok(!/\b(?:180|108|2,?150|2,?221\.31|2,?208\.8)\b/.test(values))
+  }
+}
+
+async function checkPrint(page, plan, name, quoteChanged = false) {
+  // 原生模态框打开时工具栏不可操作，但仍可通过浏览器菜单打印。
+  if (!await page.locator('dialog:modal').count()) assert.ok(await button(page, '打印原建议书').isEnabled())
+  await page.emulateMedia({ media: 'print' })
+  try {
+    await customerView(page, plan, true)
+    const paper = page.locator('.v-paper')
+    const text = await paper.innerText()
+    if (quoteChanged) {
+      const selected = row(paper, plan.basis_id, plan.quote.insured_tons)
+      assert.ok((await paper.locator('.v-tag').innerText()).includes('保费有变'))
+      assert.ok(!text.includes('有效报价'))
+      assert.equal(await selected.locator('td').nth(2).innerText(), money(plan.quote.premium))
+      assert.ok((await selected.innerText()).includes('保费有变'))
+    }
+    if (dir) await page.pdf({ path: dir + '/' + name + '.pdf', format: 'A4' })
+    return text
+  } finally {
+    await page.emulateMedia({ media: null })
+  }
+}
+
+async function checkResult(page, payout, net) {
+  const amount = page.getByTestId('farmer-payout')
+  await amount.waitFor()
+  assert.equal(await amount.innerText(), money(payout))
+  assert.equal(await page.getByTestId('farmer-net').innerText(),
+    net === 0 ? '一样' : (net > 0 ? '多 ' : '少 ') + money(Math.abs(net)) + ' 元')
+}
+
+async function checkTotals(trial, uninsured, insured) {
+  await trial.getByTestId('farmer-insured').waitFor()
+  assert.equal(await trial.getByTestId('farmer-uninsured').innerText(), money(uninsured))
+  assert.equal(await trial.getByTestId('farmer-insured').innerText(), money(insured))
 }
 
 async function explain(page, plan) {
-  await button(page, '打印建议书').waitFor()
-  await page.emulateMedia({ media: 'print' })
+  await button(page, '打印原建议书').waitFor()
+  const paper = await checkPrint(page, plan, 'proposal')
+  await click(page, '客户讲解')
   await customerView(page, plan)
-  if (dir) await page.pdf({ path: dir + '/proposal.pdf', format: 'A4' })
-  await page.emulateMedia({ media: null })
-  await click(page, '全屏讲解')
-  await page.locator('.v-present').waitFor()
   await page.reload()
-  await page.locator('.v-present').waitFor()
   await customerView(page, plan)
-  const history = await perform(page, '历史回放', '/replay', 'GET')
+  await checkResult(page, 7500, 4500)
+  const trial = page.getByTestId('farmer-trial')
+  const details = button(trial, '查看每日价格')
+  assert.ok(await details.isHidden())
+  const income = plan.comparison.local_price * plan.quote.planned_tons
+  await checkTotals(trial, income, income + 4500)
+  const history = await perform(page, '查看合同采价记录', '/replay', 'GET')
   assert.equal(history.mean_price, 2196.6)
+  assert.equal(history.fixings.length, 5)
+  assert.deepEqual(history.fixings.map(f => f.date), plan.product.fixing_dates)
   assert.equal(history.rows.find(r => r.basis_id === plan.basis_id && r.insured_tons === 50).payout, 2670)
-  await page.getByText('2,670', { exact: true }).first().waitFor()
-  for (const [width,height] of [[1366,768],[1024,768],[1440,900]]) {
-    await page.setViewportSize({ width,height })
-    await customerView(page, plan)
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), width + 'px')
-    await capture(page, '07-explain-' + width)
+  await checkResult(page, 2670, -330)
+  await checkTotals(trial, income, income - 330)
+  const summary = (await trial.getByTestId('farmer-records').innerText()).replace(/\s+/g, '')
+  const mean = '合同均价' + money(history.mean_price) + '元/吨'
+  assert.ok(summary.includes('10月19日至23日·5笔'))
+  assert.ok(summary.includes(mean))
+  const text = await trial.innerText()
+  for (const fixing of history.fixings) {
+    assert.ok(!text.includes(fixing.date) && !text.includes(money(fixing.price)))
   }
+  await customerView(page, plan)
+  await capture(page, '07-replay')
+  assert.ok(await checkPrint(page, plan, 'replay-print') === paper, 'Replay changed the printout')
+
+  await details.click()
+  const dialog = page.getByRole('dialog', { name: '合同采价明细' })
+  await dialog.waitFor()
+  assert.ok(await dialog.evaluate(el => el.matches(':modal')))
+  assert.ok((await dialog.innerText()).replace(/\s+/g, '').includes(mean))
+  const rows = await dialog.getByRole('table', { name: '每日价格' }).locator('tbody tr:visible').allInnerTexts()
+  assert.equal(rows.length, history.fixings.length)
+  for (const [i, fixing] of history.fixings.entries()) {
+    assert.ok(rows[i].includes(fixing.date) && rows[i].includes(money(fixing.price)), fixing.date)
+  }
+  await capture(page, '07-replay-details')
+  assert.ok(await checkPrint(page, plan, 'replay-details-print') === paper, 'Daily prices changed the printout')
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+  assert.ok(await details.evaluate(el => el === document.activeElement))
+  await details.click()
+  await click(dialog, '关闭')
+  await dialog.waitFor({ state: 'hidden' })
+  await checkResult(page, 2670, -330)
+  await checkTotals(trial, income, income - 330)
+  await click(page, '返回假设情景')
+  await checkResult(page, 7500, 4500)
+  await checkTotals(trial, income, income + 4500)
+  assert.ok(await details.isHidden())
+  assert.ok(await button(page, '还原建议书试算').isDisabled())
   await click(page, '退出讲解')
-  await button(page, '全屏讲解').waitFor()
+  await button(page, '客户讲解').waitFor()
+}
+
+async function checkCopy(page, handoffId) {
+  // 在页面内模拟浏览器的允许和拒绝，避免覆盖操作系统剪贴板。
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        async writeText(text) {
+          if (this.copied) throw new DOMException('Denied', 'NotAllowedError')
+          this.copied = text
+        },
+      },
+    })
+  })
+  try {
+    await click(page, '复制交接流水')
+    await page.getByText('交接流水已复制', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => navigator.clipboard.copied), handoffId)
+    await click(page, '复制交接流水')
+    await page.getByText('复制失败，请手动复制交接流水', { exact: true }).waitFor()
+    const manual = page.getByRole('textbox', { name: '交接流水', exact: true })
+    assert.equal(await manual.inputValue(), handoffId)
+    assert.ok(await manual.evaluate(input => input.readOnly && document.activeElement === input &&
+      input.selectionStart === 0 && input.selectionEnd === input.value.length))
+  } finally {
+    await page.evaluate(() => { delete navigator.clipboard })
+  }
 }
 
 async function follow(page, plan, team, t) {
+  const finder = page.locator('.finder')
+  const selector = field(page.locator('.finder'), '切换版本')
+  const old = { ...plan, version: 1 }
+  await finder.getByRole('searchbox').fill(plan.proposal_id)
+  await field(finder, '筛选跟进状态').selectOption({ label: '历史版本' })
+  await button(finder, '打开 ' + planKey(old)).waitFor()
+  assert.equal(await button(finder, '打开 ' + planKey(plan)).count(), 0)
+  await click(finder, '清空筛选')
+  await assertCurrent(page, plan)
+  await selector.selectOption(planKey(old))
+  await assertCurrent(page, old)
+  assert.equal(await button(page, /记录意向|转保司投保|调整方案/).count(), 0)
+  await selector.selectOption(planKey(plan))
+  await assertCurrent(page, plan)
   await page.getByLabel('保司客户引用').selectOption({ index: 1 })
   await perform(page, '记录意向', '/intent')
   const h = await perform(page, '转保司投保', '/handoff')
   assert.equal(h.quote_id, plan.quote.quote_id)
   assert.equal(h.version, 2)
-  const query = () => perform(page, '按原流水查单', '/query')
+  await checkCopy(page, h.handoff_id)
+  const query = () => perform(page, '刷新办理进度', '/handoffs/' + h.handoff_id, 'GET')
   const untouched = await query()
   assert.equal(untouched.status, h.status)
   assert.deepEqual(untouched.receipts, h.receipts)
+  await page.getByText(/暂无新回执/).first().waitFor()
   if (withFixtures) {
     assert.equal(h.status, 'transferred')
     await page.locator('.follow').getByText(/待核实/).filter({ visible: true }).first().waitFor()
@@ -578,6 +739,11 @@ async function follow(page, plan, team, t) {
       assert.ok(current.evidence == null, 'Sales without details permission received payment details')
     }
     assert.equal(await button(page, '核验采价与资金').count(), 0)
+    await tab(page, '回执核验')
+    await page.getByTestId('receipt-empty').waitFor()
+    assert.equal(await page.locator('.v-receipt .v-stats').count(), 0)
+    await click(page, '返回跟进')
+    await assertCurrent(page, plan)
     await nav(team, '展业与跟进')
     const workspace = await perform(team, '团队', '/workspace', 'GET')
     const record = workspace.handoffs.find(item => item.handoff_id === h.handoff_id)
@@ -585,7 +751,8 @@ async function follow(page, plan, team, t) {
     assert.equal(record.evidence.mean_price, 2196.6)
     assert.equal(record.evidence.paid_amount, 2670)
     assert.equal(record.evidence.verified, true)
-    await field(team, '建议书版本').selectOption(plan.proposal_id + ' · V2')
+    await openPlan(team, plan)
+    assert.equal(await button(team, /记录意向|转保司投保|调整方案/).count(), 0)
     await click(team, '核验采价与资金')
     await team.locator('.v-receipt').waitFor()
     assert.deepEqual(await team.locator('.v-stats b').allInnerTexts(), Array(4).fill('2,670'))
@@ -631,3 +798,187 @@ async function journey(t, buildPlan) {
 
 test('员工操作：监控、研判、预测、档位对比、报价改量、讲解和交接', t => journey(t, design))
 test('员工先询价再选备选，改偏好、调锁价量、回读、讲解和交接均保留人工决定', t => journey(t, advisedDesign))
+
+test('客户讲解隔离工作台，切换全屏和两类价格不改原版，变价、到期与会话失效安全处理', async t => {
+  dir = process.env.V8_SCREENSHOTS
+  if (withFixtures) {
+    await isolatedScenario(t)
+    await fixture('redirect')
+  }
+  const { call } = await employee(t, 'sales')
+  const { bases, customers } = await call('/workspace')
+  const selected = await quote(call, product(bases, 2200), 50)
+  assert.equal(selected.premium, 1250)
+  const plan = await call('/proposals', proposal(selected))
+  const end = Date.parse(selected.expires_at)
+  assert.ok(Date.parse(selected.issued_at) <= Date.parse(plan.created_at) && Date.parse(plan.created_at) < end)
+  assert.ok(end <= Date.parse(plan.basis.expires_at) && end <= Date.parse(plan.product.sales_cutoff))
+  if (selected.valid_until) {
+    assert.ok(Date.parse(selected.valid_until) > Date.now())
+    const row = plan.comparison.rows.find(r => r.quote_id === selected.quote_id)
+    assert.equal(row.valid_until, selected.valid_until)
+  }
+  const browser = await chromium.launch({ executablePath: process.env.BROWSER_EXECUTABLE })
+  t.after(() => browser.close())
+  const page = await open(browser, t, 'sales', '#show')
+  assert.equal(new URL(page.url()).hash, '#follow')
+  assert.deepEqual(await page.getByTestId('page-nav').getByRole('button').allInnerTexts(),
+    ['建议书与交接', '回执核验'])
+  await openPlan(page, plan)
+  await page.evaluate(() => history.replaceState(null, '', '#show'))
+  await page.reload()
+  await button(page, '客户讲解').waitFor()
+  assert.equal(new URL(page.url()).hash, '#follow')
+  await assertCurrent(page, plan)
+  const customer = page.getByLabel('保司客户引用')
+  const ref = customers[0].customer_ref
+  await customer.selectOption(ref)
+  await button(page, '客户讲解').focus()
+  const scroll = await page.evaluate(() => {
+    window.scrollTo(0, 80)
+    return window.scrollY
+  })
+  await page.keyboard.press('Enter')
+  await customerView(page, plan)
+  assert.equal(await page.evaluate(() => !!document.fullscreenElement), false)
+  assert.ok(await page.evaluate(ref => !document.body.textContent.includes(ref) &&
+    ![...Object.values(sessionStorage), ...Object.values(localStorage)].some(v => v.includes(ref)), ref))
+  await click(page, '全屏')
+  await button(page, '退出全屏').waitFor()
+  await customerView(page, plan)
+  await click(page, '退出全屏')
+  await button(page, '全屏').waitFor()
+  await click(page, '全屏')
+  await button(page, '退出全屏').waitFor()
+  // 浏览器自身终止全屏与按钮退出走同一 fullscreenchange 通知。
+  await page.evaluate(() => document.exitFullscreen())
+  await button(page, '全屏').waitFor()
+  await page.keyboard.press('Escape')
+  await customerView(page, plan)
+  await click(page, '全屏')
+  await button(page, '退出全屏').waitFor()
+  await click(page, '退出讲解')
+  assert.equal(await customer.inputValue(), ref)
+  await assertCurrent(page, plan)
+  assert.equal(await page.evaluate(() => !!document.fullscreenElement), false)
+  assert.equal(await page.evaluate(() => window.scrollY), scroll)
+  assert.ok(await button(page, '客户讲解').evaluate(b => b === document.activeElement))
+  await click(page, '客户讲解')
+  const trial = page.getByTestId('farmer-trial')
+  const preset = average => trial.locator('[data-testid=farmer-preset][data-price="' + average + '"]')
+  await checkResult(page, 5000, 3750)
+  assert.equal(await trial.getByTestId('farmer-preset').count(), 3)
+  assert.ok(await page.locator('.v-paper').isHidden())
+  await capture(page, '07-show', trial)
+  const paper = await checkPrint(page, plan, 'show-print')
+  await customerView(page, plan)
+  assert.match(await trial.getByRole('status').innerText(), /报价有效至/)
+  const average = field(trial, '假设合同五日均价（元/吨）')
+  const local = field(trial, '假设粮站收购价（元/斤）')
+  assert.ok(await average.isVisible())
+  assert.equal(Number(await local.inputValue()), 1.05)
+  const totals = (uninsured, insured) => checkTotals(trial, uninsured, insured)
+  await totals(210000, 213750)
+  const [localResult] = await Promise.all([required(page, '/compare').then(body), local.fill('1.12')])
+  assert.equal(localResult.local_price, 2240)
+  assert.equal(localResult.settlement_price, 2100)
+  await checkResult(page, 5000, 3750)
+  await totals(224000, 227750)
+  for (const [price, payout, net] of [[2190,500,-750],[2200,0,-1250],[2100,5000,3750]]) {
+    await preset(price).click()
+    await checkResult(page, payout, net)
+    await totals(224000, 224000 + net)
+    assert.equal(await preset(price).getAttribute('aria-pressed'), 'true')
+    if (!payout) assert.ok((await trial.innerText()).includes('不赔'))
+    await capture(page, '07-price-' + price)
+    if (price === 2190) {
+      await page.reload()
+      await customerView(page, plan)
+      await checkResult(page, payout, net)
+      assert.equal(Number(await local.inputValue()), 1.12)
+      await totals(224000, 224000 + net)
+      assert.ok(await checkPrint(page, plan, 'temporary-print') === paper, 'Temporary price changed the printout')
+    }
+  }
+  for (const [width,height] of [[1366,768],[1024,768],[768,1024],[390,844],[1440,900]]) {
+    await page.setViewportSize({ width,height })
+    await customerView(page, plan)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), width + 'px')
+    await capture(page, '07-explain-' + width)
+  }
+  await average.fill('-1')
+  await trial.getByRole('alert').waitFor()
+  assert.ok(await trial.getByTestId('farmer-payout').isHidden())
+  await average.fill('2175')
+  await checkResult(page, 1250, 0)
+  await click(page, '还原建议书试算')
+  await checkResult(page, 5000, 3750)
+  await totals(210000, 213750)
+  assert.equal(Number(await local.inputValue()), 1.05)
+  assert.equal(await average.inputValue(), '2100')
+  await click(page, '退出讲解')
+  assert.equal(await customer.inputValue(), '')
+  await assertCurrent(page, plan)
+  assert.deepEqual((await call(planPath(plan))).comparison, plan.comparison)
+
+  if (withFixtures) {
+    await call(planPath(plan) + '/intent', { request_id: id(), customer_ref: customers[0].customer_ref })
+    const handoff = await call(planPath(plan) + '/handoff', { request_id: id() })
+    await fixture('send', handoff.handoff_id, 'changed')
+    const changed = await call('/handoffs/' + handoff.handoff_id + '/query', {})
+    assert.equal(changed.status, 'quote_changed')
+    assert.equal(changed.external_premium - plan.quote.premium, 50)
+    const linked = { ...plan, handoff_id: handoff.handoff_id, customer_ref: handoff.customer_ref,
+      customerLabel: customers[0].label, eventId: changed.receipts.at(-1).event_id }
+    await page.reload()
+    await button(page, '客户讲解').waitFor()
+    const finder = page.locator('.finder')
+    await finder.getByRole('searchbox').fill(linked.customerLabel)
+    await finder.getByRole('table').getByText(linked.customerLabel, { exact: true }).first().waitFor()
+    assert.ok(await page.getByTestId('follow-identity').isHidden())
+    await click(finder, '清空筛选')
+    await assertCurrent(page, linked)
+    assert.ok((await page.getByTestId('follow-identity').innerText()).includes(linked.customerLabel))
+    const change = await page.getByTestId('premium-change').innerText()
+    assert.match(change, /1,250[^]*1,300[^]*增加\s*50\s*元[^]*4%/)
+    assert.equal(await button(page, /记录意向|转保司投保|调整方案|确认报价|确认保费|重新提交/).count(), 0)
+    assert.equal(await button(page, '核验采价与资金').count(), 0)
+    assert.ok(!(await page.locator('.follow').innerText()).includes('已不可售'))
+    const changedPaper = await checkPrint(page, linked, 'changed-follow', true)
+    await click(page, '客户讲解')
+    for (const state of ['changed', 'expired']) {
+      if (state === 'expired') {
+        await fixture('expired-quote', selected.quote_id)
+        await page.reload()
+      }
+      await customerView(page, linked)
+      const status = await trial.getByRole('status').innerText()
+      assert.ok(status.includes('保费有变') && !status.includes('报价有效至'))
+      assert.equal(status.includes('原报价已过期'), state === 'expired')
+      await checkResult(page, 5000, 3750)
+      await capture(page, '07-' + state)
+      const printed = await checkPrint(page, linked, state + '-print', true)
+      assert.equal(printed.includes('原报价已到期'), state === 'expired')
+      if (state === 'changed') assert.ok(printed === changedPaper, 'Different printouts after premium change')
+    }
+    await page.setViewportSize({ width: 390, height: 844 })
+    await capture(page, '07-expired-390')
+    for (const [price, payout, net] of [[2190,500,-750],[2200,0,-1250]]) {
+      await preset(price).click()
+      await checkResult(page, payout, net)
+      assert.match(await trial.getByRole('status').innerText(), /原报价已过期.*保费有变/)
+      await capture(page, '07-expired-390-' + price)
+    }
+  } else {
+    await click(page, '客户讲解')
+  }
+  const token = await page.evaluate(() => sessionStorage.getItem('grainguard.employee.v3'))
+  await request('/session', { token, method: 'DELETE', status: 204 })
+  await page.reload()
+  await button(page, '退出讲解').waitFor()
+  assert.ok(await button(page, '打印原建议书').isDisabled())
+  assert.ok(await trial.isHidden() && await page.getByTestId('module-nav').isHidden())
+  assert.ok(await field(page, '员工账号').isHidden())
+  await click(page, '退出讲解')
+  await button(page, '登录').waitFor()
+})

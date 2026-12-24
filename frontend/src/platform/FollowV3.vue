@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import BasisSummary from './BasisSummary.vue'
-import { useAvailability } from './pilot'
+import Icon from './Icon.vue'
+import { matchesHandoff, useFollowState } from './followState'
 import { computed, nextTick, ref, watch } from 'vue'
 import ProposalV3 from './ProposalV3.vue'
 import PlanAdvice from './PlanAdvice.vue'
 import {
-  quoteLabel,
+  v3,
   requestId,
   price,
   post,
@@ -23,12 +24,15 @@ const props = defineProps<{
   canResearch?: boolean
   actions: string[]
   employeeId: string
+  commit?: (request: () => Promise<[Proposal, Handoff?]>) => void
+  saving?: boolean
+  saveError?: string
 }>()
 const emit = defineEmits<{
   'view-selection': [id: string]
   refresh: []
   revise: []
-  present: []
+  present: [customer: string]
   update: [proposal: Proposal, handoff?: Handoff]
   navigate: [page: string]
 }>()
@@ -36,15 +40,14 @@ function archivedTier(id: string | null) {
   const row = props.proposal.advice?.rows.find((r) => r.basis_id === id)
   return row ? price(row.guarantee_price) + ' 档' : '无'
 }
-const handoff = computed(() =>
-  props.workspace.handoffs.find(
-    (h) =>
-      keyOf(h) === keyOf(props.proposal) &&
-      h.handoff_id === props.proposal.handoff_id &&
-      h.quote_id === props.proposal.quote.quote_id &&
-      h.customer_ref === props.proposal.customer_ref,
+const follow = useFollowState(() => props.workspace)
+const info = computed(() => follow(props.proposal))
+const multipleVersions = computed(() =>
+  props.workspace.proposals.some(
+    (p) => p.proposal_id === props.proposal.proposal_id && p.version !== props.proposal.version,
   ),
 )
+const handoff = computed(() => info.value.handoff)
 const evidence = computed(() => (props.actions.includes('details') ? handoff.value?.evidence : null))
 const canEdit = computed(
   () => props.actions.includes('sales') && props.employeeId === props.proposal.actor_id,
@@ -117,113 +120,193 @@ const checkLabels = {
   approval: '批准金额',
   funds: '资金合计',
 }
-const latest = computed(
-  () =>
-    !props.workspace.proposals.some(
-      (p) => p.proposal_id === props.proposal.proposal_id && p.version > props.proposal.version,
-    ),
+const customer = ref(props.proposal.customer_ref || '')
+const notice = ref('')
+const error = ref('')
+const refreshing = ref(false)
+const busy = computed(() => props.saving || refreshing.value)
+const selectedCustomer = computed(() =>
+  props.workspace.customers.find((c) => c.customer_ref === customer.value),
 )
-const customer = ref(props.proposal.customer_ref || ''),
-  notice = ref(''),
-  error = ref(''),
-  busy = ref(false)
-const { inactive: unavailable, needsQuote } = useAvailability(() => props.workspace)
-const inactive = computed(() => unavailable(props.proposal))
-const eligible = computed(() => !needsQuote(props.proposal))
-const validCustomer = computed(() => props.workspace.customers.some((c) => c.customer_ref === customer.value))
-watch(
-  () => props.proposal.customer_ref,
-  (value) => {
-    customer.value = value || ''
-  },
-)
-const state = computed(() => {
-  if (handoff.value) return status(handoff.value.status)
-  if (props.proposal.handoff_id) return '原单待核实'
-  if (!latest.value) return '历史版本'
-  if (!eligible.value) return '待重新询价'
-  return props.proposal.intent ? '已记录意向' : '未转交'
+const canRevise = computed(() => canEdit.value && info.value.latest && !props.proposal.handoff_id)
+const canRefresh = computed(() => !!props.proposal.handoff_id && props.actions.includes('sales') &&
+  (canEdit.value || props.actions.includes('team')))
+watch(() => props.proposal.customer_ref, (value) => {
+  customer.value = value || ''
 })
+
+const differenceLabel = computed(() => {
+  const { originalPremium, difference } = info.value
+  if (difference == null) return '差额待核实'
+  if (difference === 0) return '与原保费相同'
+  const delta = Math.abs(difference)
+  const rate = originalPremium ? '（' + price(delta / originalPremium * 100) + '%）' : ''
+  return (difference > 0 ? '增加 ' : '减少 ') + price(delta) + ' 元' + rate
+})
+const advice: Record<string, string> = {
+  pending: '请凭交接流水向保司查询受理结果，勿重复提交。',
+  supplement: '请按回执要求在保司原渠道补件，再刷新进度。',
+  draft: '请在保司原渠道核对草稿并完成投保手续，等待受理回执。',
+  transferred: '请凭交接流水在保司原渠道核实是否受理，勿重复提交。',
+  quote_changed: '回传金额仅供核对，请客户在保司原渠道重新确认保费。',
+  accepted: '请核对受理号，等待保司回传出单结果。',
+  issued: '请核对保单号和保障信息，后续进度以保司回执为准。',
+  settled: '请核对保司结案记录，实际到账情况以保司确认为准。',
+}
+const guidance = computed(() => {
+  if (handoff.value?.status === 'settled' && evidence.value?.verified === false)
+    return '保司已回传结案进度，回执明细仍待核实。请核验采价与资金。'
+  return advice[handoff.value?.status ?? ''] || '原单资料待核实，请凭交接流水联系保司，勿重复提交。'
+})
+const emptyReceipt = computed(() => {
+  if (!props.proposal.handoff_id)
+    return ['本版尚未交接', '交接后，保司回传的采价与资金明细可在此核验。']
+  if (!props.actions.includes('details'))
+    return ['无回执明细查看权限', '请联系有明细查看权限的经办人核验采价与资金。']
+  if (!handoff.value || handoff.value.status === 'unverified')
+    return ['原单待核实', '本版与交接记录暂无法核对，请返回跟进核实原流水。']
+  if (!handoff.value.receipts.length)
+    return ['尚未收到保司回执', '已生成交接流水，可稍后刷新办理进度。']
+  return ['仅收到办理进度', '保司尚未回传采价或资金明细，可稍后刷新办理进度。']
+})
+const historyOpen = ref(false)
+const events = computed(() => {
+  const rows = handoff.value?.receipts ?? []
+  return historyOpen.value ? rows : rows.slice(-3)
+})
+const clipboard = ref<'copied' | 'manual'>()
+const fallback = ref<HTMLInputElement>()
+async function copyHandoff() {
+  const id = props.proposal.handoff_id
+  if (!id) return
+  clipboard.value = undefined
+  try {
+    await navigator.clipboard.writeText(id)
+    clipboard.value = 'copied'
+  } catch {
+    clipboard.value = 'manual'
+    await nextTick()
+    fallback.value?.select()
+  }
+}
+const presentButton = ref<HTMLButtonElement>()
+function resume(previous?: string) {
+  const p = props.proposal
+  if (
+    previous && canEdit.value && !info.value.inactive &&
+    !p.intent && !p.customer_ref && !p.handoff_id && !handoff.value &&
+    props.workspace.customers.some((c) => c.customer_ref === previous)
+  ) customer.value = previous
+  presentButton.value?.focus({ preventScroll: true })
+}
+defineExpose({ resume })
 const paper = ref<InstanceType<typeof ProposalV3>>()
 function print() {
   if (paper.value?.verification === 'ready') window.print()
 }
+// 只读刷新与意向、投保分开处理，查询失败时保留已核对过的资料。
+async function refreshProgress() {
+  const p = props.proposal
+  if (busy.value || !canRefresh.value || !p.handoff_id) return
+  refreshing.value = true
+  error.value = notice.value = ''
+  const previous = handoff.value
+  try {
+    const h = await v3<Handoff>('/handoffs/' + encodeURIComponent(p.handoff_id))
+    if (p !== props.proposal || previous !== handoff.value) return
+    if (!matchesHandoff(p, h)) throw new Error('交接回执与本版建议书不符，请核实原流水。')
+    const known = new Set(previous?.receipts.map((r) => r.receipt_id))
+    const added = h.receipts.filter((r) => !known.has(r.receipt_id)).length
+    notice.value = added ? '已更新 ' + added + ' 条回执' : '已刷新，暂无新回执'
+    emit('update', p, h)
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    refreshing.value = false
+  }
+}
+
 // 同一版同一客户的重试复用请求号。原流水一旦存在，只能查单。
 const intentIds = new Map<string, string>()
 let transferId = ''
-async function submit() {
-  if (busy.value || !props.actions.includes('sales')) return
+function submit() {
   const p = props.proposal
-  const original = handoff.value?.handoff_id || p.handoff_id
-  if (!original) {
-    if (!canEdit.value || !latest.value || inactive.value || !validCustomer.value) return
-    if (
-      p.intent &&
-      (!canTransfer.value ||
-        !eligible.value ||
-        customer.value !== p.customer_ref ||
-        paper.value?.verification !== 'ready')
-    )
-      return
-  }
-  busy.value = true
-  error.value = notice.value = ''
+  const refId = selectedCustomer.value?.customer_ref
+  if (busy.value || !canRevise.value || info.value.inactive || !refId || !props.commit) return
+  if (
+    p.intent &&
+    (!canTransfer.value || info.value.needsQuote || refId !== p.customer_ref ||
+      paper.value?.verification !== 'ready')
+  ) return
   const path = '/proposals/' + encodeURIComponent(p.proposal_id) + '/' + p.version
-  try {
-    if (!p.intent && !original) {
-      const id = intentIds.get(customer.value) ?? requestId()
-      intentIds.set(customer.value, id)
-      const saved = await post<Proposal>(path + '/intent', { customer_ref: customer.value, request_id: id })
+  // 切换版本会卸载本组件。由工作台接收原版结果，避免切单后向其他版本回写。
+  props.commit(async () => {
+    if (!p.intent) {
+      const id = intentIds.get(refId) ?? requestId()
+      intentIds.set(refId, id)
+      const saved = await post<Proposal>(path + '/intent', { customer_ref: refId, request_id: id })
       if (
         keyOf(saved) !== keyOf(p) ||
-        saved.customer_ref !== customer.value ||
-        saved.quote.quote_id !== p.quote.quote_id
+        saved.actor_id !== p.actor_id ||
+        saved.customer_ref !== refId ||
+        saved.quote.quote_id !== p.quote.quote_id ||
+        !saved.intent
       )
         throw new Error('意向记录与本版建议书不符，请刷新后核实。')
-      emit('update', saved)
-    } else {
-      const h = original
-        ? await post<Handoff>('/handoffs/' + encodeURIComponent(original) + '/query')
-        : await post<Handoff>(path + '/handoff', { request_id: (transferId ||= requestId()) })
-      if (
-        keyOf(h) !== keyOf(p) ||
-        (original && h.handoff_id !== original) ||
-        h.quote_id !== p.quote.quote_id ||
-        h.customer_ref !== p.customer_ref
-      )
-        throw new Error('交接回执与本版建议书不符，请核实原流水。')
-      emit('update', { ...p, handoff_id: h.handoff_id }, h)
-      if (original) notice.value = '已查询原流水 · ' + status(h.status)
+      return [saved]
     }
-  } catch (e) {
-    error.value = (e as Error).message
-    emit('refresh')
-  } finally {
-    busy.value = false
-  }
+    const h = await post<Handoff>(path + '/handoff', { request_id: (transferId ||= requestId()) })
+    const updated = { ...p, handoff_id: h.handoff_id }
+    if (!matchesHandoff(updated, h))
+      throw new Error('交接回执与本版建议书不符，请核实原流水。')
+    return [updated, h]
+  })
 }
 </script>
 <template>
   <div v-if="!receipts" class="v-split follow">
-    <div class="v-stack">
+    <header class="v-card identity" data-testid="follow-identity">
+      <div>
+        <div class="v-actions">
+          <Icon name="user" />
+          <h2>{{ proposal.customer_ref ? info.customerName : '未关联客户' }}</h2>
+          <span>{{ proposal.quote.region }}</span>
+          <span v-if="!canEdit" class="muted">团队记录只读</span>
+        </div>
+        <div class="v-actions context">
+          <span>{{ keyOf(proposal) }}</span>
+          <b v-if="multipleVersions">{{ info.latest ? '最新版本' : '历史版本' }}</b>
+          <span v-if="info.archived">已归档 · 仅供回看</span>
+          <span v-else-if="proposal.handoff_id">原单已锁定</span>
+        </div>
+      </div>
       <div class="v-actions">
-        <button class="v-btn primary" :disabled="paper?.verification !== 'ready'" @click="emit('present')">
-          全屏讲解
-        </button>
-        <button class="v-btn" :disabled="paper?.verification !== 'ready'" @click="print">打印建议书</button>
         <button
-          v-if="canEdit && latest && !handoff && !proposal.handoff_id"
+          ref="presentButton"
           class="v-btn"
-          @click="emit('revise')"
+          :class="{ primary: !proposal.intent && !proposal.handoff_id && !selectedCustomer && !info.needsQuote && canEdit }"
+          :disabled="busy || paper?.verification !== 'ready'"
+          @click="emit('present', !proposal.intent && selectedCustomer ? customer : '')"
         >
-          调整方案 · 重新询价
+          <Icon name="eye" :size="17" />客户讲解
         </button>
+        <button class="v-btn" :disabled="paper?.verification !== 'ready'" @click="print">打印原建议书</button>
       </div>
-      <div v-if="paper?.verification === 'failed'" class="v-warn" role="alert">
-        原版比较资料不完整，请刷新。
-        <button class="v-link" @click="emit('refresh')">刷新</button>
-      </div>
-      <details v-if="proposal.advice" class="v-card notes advice-history" data-testid="advice-history">
+    </header>
+    <div class="v-stack proposal">
+      <ProposalV3
+        ref="paper"
+        :key="keyOf(proposal) + proposal.quote.quote_id"
+        :proposal="proposal"
+        :archived="info.needsQuote"
+        :quote-changed="info.changed"
+        :quote-label="info.quoteLabel"
+        :catalog-label="info.catalogLabel"
+      />
+      <button v-if="paper?.verification === 'failed'" class="v-link" @click="emit('refresh')">
+        刷新原版资料
+      </button>
+      <details v-if="proposal.advice && proposal.comparison?.rows" class="v-card notes advice-history" data-testid="advice-history">
         <summary>
           <strong>选档回顾</strong>
           <template v-if="proposal.advice.recommended_basis_id"> · 当时推荐 {{ archivedTier(proposal.advice.recommended_basis_id) }}
@@ -265,14 +348,14 @@ async function submit() {
           </template>
         </div>
       </details>
-      <ProposalV3
-        ref="paper"
-        :key="keyOf(proposal) + proposal.quote.quote_id"
-        :proposal="proposal"
-        :archived="!eligible || !latest"
-      />
       <details class="v-card notes">
         <summary>查看选档与计费记录</summary>
+        <BasisSummary
+          v-if="proposal.basis"
+          :basis="proposal.basis"
+          :tons="proposal.quote.insured_tons"
+          :archived="info.inactive || !!proposal.handoff_id"
+        />
         <p v-if="proposal.reason && !proposal.advice">选档理由 · {{ proposal.reason }}</p>
         <template v-if="proposal.selection">
           <div class="v-row">
@@ -308,132 +391,142 @@ async function submit() {
     <section class="v-card transfer" aria-label="投保交接">
       <div class="v-row">
         <h2>投保交接</h2>
-        <span
-          class="v-tag"
-          :class="{
-            attention:
-              handoff && ['pending', 'supplement', 'quote_changed', 'transferred'].includes(handoff.status),
-          }"
-        >
-          {{ state }}
-        </span>
+        <span class="v-tag" :class="info.tone">{{ info.state }}</span>
       </div>
-      <BasisSummary
-        v-if="proposal.basis"
-        :basis="proposal.basis"
-        :tons="proposal.quote.insured_tons"
-        :archived="inactive"
-      />
-      <p v-if="inactive" role="alert" class="v-warn">
-        本版保障档位已不可售。{{
-          handoff || proposal.handoff_id
-            ? '原交接仍可查单和核验。'
-            : latest
-              ? '请调整方案，选择有效版本并重新询价。'
-              : '历史版本仅可回看，请切换至最新版本。'
-        }}
-      </p>
-      <p v-if="!handoff">意向仅供跟进，客户确认与签署由保司渠道办理。</p>
-      <form
-        v-if="!handoff && !proposal.handoff_id && latest && !inactive && canEdit"
-        @submit.prevent="submit"
-      >
-        <fieldset :disabled="busy">
-          <label v-if="!proposal.intent">
-            保司客户引用
-            <select v-model="customer" required>
-              <option value="">选择已建档客户</option>
-              <option v-for="c in workspace.customers" :key="c.customer_ref" :value="c.customer_ref">
-                {{ c.label }} · {{ c.customer_ref }}
-              </option>
-            </select>
-          </label>
-          <div v-else class="v-note">
-            <b>已记录意向 · {{ proposal.customer_ref }}</b>
-            <div>{{ keyOf(proposal) }} · 条款 {{ proposal.product.terms_version }}</div>
-            <div>{{ proposal.quote.insured_tons }} 吨 · 保费 {{ price(proposal.quote.premium) }} 元</div>
-            <div v-if="proposal.quote.official_quote_id">
-              保司报价号 {{ proposal.quote.official_quote_id }}
-            </div>
-          </div>
-          <p v-if="!validCustomer">请在保司原渠道核实客户档案，缺档时先补齐资料。</p>
-          <p v-if="!eligible" class="v-warn">
-            {{ quoteLabel(proposal.quote) }}，请重新询价并保存新版本后交接。
-          </p>
-          <button v-if="!proposal.intent" class="v-btn primary" :disabled="!validCustomer">记录意向</button>
-          <button
-            v-else-if="canTransfer"
-            class="v-btn primary"
-            :disabled="!eligible || !validCustomer || paper?.verification !== 'ready'"
-          >
-            转保司投保
-          </button>
-          <p v-else>请由获交接授权的经办人办理。</p>
-        </fieldset>
-      </form>
-      <template v-else-if="handoff">
-        <dl class="references">
-          <dt>交接流水</dt>
-          <dd>{{ handoff.handoff_id }}</dd>
-          <dt>客户引用</dt>
-          <dd>{{ handoff.customer_ref }}</dd>
-          <dt>保司报价号</dt>
-          <dd>{{ proposal.quote.official_quote_id || '未返回' }}</dd>
-          <dt>受理号</dt>
-          <dd>{{ handoff.acceptance_no || '待返回' }}</dd>
-          <dt>保单号</dt>
-          <dd>{{ handoff.policy_no || '待返回' }}</dd>
-        </dl>
-        <p
-          v-if="handoff.reason && !handoff.receipts.some((r) => r.reason === handoff?.reason)"
-          class="v-warn"
-        >
+      <template v-if="proposal.handoff_id">
+        <div v-if="info.changed" class="premium" data-testid="premium-change">
+          <span>原保费<b>{{ price(info.originalPremium) }} 元</b></span>
+          <Icon name="arrow" :size="19" />
+          <span>保司回传<b>{{ price(info.externalPremium) }} 元</b></span>
+          <strong>{{ differenceLabel }}</strong>
+        </div>
+        <small v-if="info.changed && handoff?.status !== 'quote_changed'">
+          以上为历史变价记录，实际保费请向保司核实。
+        </small>
+        <p class="guidance">{{ guidance }}</p>
+        <p v-if="handoff?.reason && !events.some((r) => r.reason === handoff?.reason)">
           {{ handoff.reason }}
-        </p>
-        <p v-if="handoff.status === 'supplement'">请在保司原渠道补件，再按原流水查单。</p>
-        <p v-if="handoff.status === 'pending'">请勿再次提交，按原流水查询受理结果。</p>
-        <p v-if="handoff.status === 'transferred'">
-          请在保司投保入口凭交接流水核实原单，跳转成功不能证明已受理。
-        </p>
-        <p v-if="handoff.status === 'quote_changed'" class="v-warn">
-          原 V{{ handoff.version }} 保费 {{ price(handoff.original_premium) }} 元，保司最新保费
-          {{ price(handoff.external_premium) }}
-          元。请在原渠道核对差异并重新确认。原单已锁定，如需重新询价请新建方案。
         </p>
         <div class="v-actions">
           <button
-            v-if="handoff.status !== 'unverified'"
-            class="v-btn primary"
+            v-if="canRefresh"
+            class="v-btn"
+            :class="{ primary: !evidence }"
             :disabled="busy"
-            @click="submit"
+            @click="refreshProgress"
           >
-            按原流水查单
+            <Icon name="refresh" :size="16" />{{ busy ? '正在刷新…' : '刷新办理进度' }}
           </button>
-          <p v-else class="v-warn">回执资料不全，请到保司原渠道核对交接流水。</p>
-          <button v-if="evidence" ref="verifyButton" class="v-btn" @click="showReceipt">
+          <button v-if="evidence" ref="verifyButton" class="v-btn primary" @click="showReceipt">
             核验采价与资金
           </button>
+          <button class="v-link" @click="copyHandoff">复制交接流水</button>
         </div>
-        <div class="v-row">
-          <h3 v-if="handoff.receipts.length">回执记录（{{ handoff.receipts.length }}）</h3>
-          <small>进度更新 · {{ time(handoff.updated_at) }}（北京）</small>
-        </div>
-        <div v-for="r in handoff.receipts" :key="r.receipt_id" class="event">
-          <div class="v-row">
-            <b>{{ status(r.status) }}</b>
-            <small>{{ time(r.created_at) }}</small>
+        <small v-if="canRefresh">按原流水读取已收回执，不会确认保费或重复投保。</small>
+        <p v-if="notice" role="status">{{ notice }}</p>
+        <div v-if="error" role="alert" class="gg-error">{{ error }}</div>
+        <p v-if="clipboard === 'copied'" role="status">交接流水已复制</p>
+        <template v-if="clipboard === 'manual'">
+          <p role="status">复制失败，请手动复制交接流水</p>
+          <input ref="fallback" aria-label="交接流水" readonly :value="proposal.handoff_id" />
+        </template>
+        <details class="notes references">
+          <summary>交接流水与相关编号</summary>
+          <dl>
+            <dt>交接流水</dt>
+            <dd>{{ proposal.handoff_id }}</dd>
+            <dt>客户引用</dt>
+            <dd>{{ proposal.customer_ref || '未返回' }}</dd>
+            <dt>保司报价号</dt>
+            <dd>{{ proposal.quote.official_quote_id || '未返回' }}</dd>
+            <template v-if="handoff?.draft_no">
+              <dt>草稿号</dt>
+              <dd>{{ handoff.draft_no }}</dd>
+            </template>
+            <dt>受理号</dt>
+            <dd>{{ handoff?.acceptance_no || '未返回' }}</dd>
+            <dt>保单号</dt>
+            <dd>{{ handoff?.policy_no || '未返回' }}</dd>
+          </dl>
+        </details>
+        <template v-if="handoff">
+          <div class="v-row timeline">
+            <h3>回执记录（{{ handoff.receipts.length }}）</h3>
+            <small>进度更新 {{ time(handoff.updated_at) }}（北京）</small>
           </div>
-          <small v-if="r.event_id">回执号 {{ r.event_id }}</small>
-          <p v-if="r.reason">{{ r.reason }}</p>
-        </div>
+          <button
+            v-if="handoff.receipts.length > 3"
+            class="v-link"
+            :aria-expanded="historyOpen"
+            @click="historyOpen = !historyOpen"
+          >
+            {{ historyOpen ? '仅看最近 3 条' : '查看更早的回执' }}
+          </button>
+          <ol v-if="events.length" class="events">
+            <li v-for="r in events" :key="r.receipt_id">
+              <div class="v-row">
+                <b>{{ status(r.status) }}</b>
+                <small>{{ time(r.created_at) }}</small>
+              </div>
+              <small v-if="r.event_id">回执号 {{ r.event_id }}</small>
+              <p v-if="r.reason">{{ r.reason }}</p>
+            </li>
+          </ol>
+          <p v-else>尚未收到保司回执。</p>
+        </template>
       </template>
-      <button v-else-if="proposal.handoff_id" class="v-btn" :disabled="busy" @click="submit">
-        按原流水查单
-      </button>
-      <p v-else-if="!canEdit">团队记录只读，请联系原经办人办理。</p>
-      <p v-else-if="!latest">历史版本只读，请切换到最新版本办理。</p>
-      <p v-if="notice" role="status">{{ notice }}</p>
-      <div v-if="error" role="alert" class="gg-error">{{ error }}</div>
+      <template v-else-if="canRevise">
+        <p v-if="info.needsQuote">请调整方案，重新询价并保存新版本后再交接。</p>
+        <form v-if="!info.inactive" @submit.prevent="submit">
+          <fieldset :disabled="busy">
+            <label v-if="!proposal.intent">
+              保司客户引用
+              <select v-model="customer" required>
+                <option value="">选择已建档客户</option>
+                <option v-for="c in workspace.customers" :key="c.customer_ref" :value="c.customer_ref">
+                  {{ c.label }} · {{ c.customer_ref }}
+                </option>
+              </select>
+            </label>
+            <div v-else class="v-note intent">
+              <strong>客户引用 {{ proposal.customer_ref }}</strong>
+              <div>{{ price(proposal.quote.guarantee_price) }} 档 · {{ proposal.quote.insured_tons }} 吨 ·
+                保费 {{ price(proposal.quote.premium) }} 元</div>
+              <div v-if="proposal.quote.official_quote_id">保司报价号 {{ proposal.quote.official_quote_id }}</div>
+            </div>
+            <p v-if="!selectedCustomer && (proposal.intent || !workspace.customers.length)">
+              请在保司原渠道核实客户档案，缺档时先补齐资料。
+            </p>
+            <small>意向仅供跟进，客户确认与签署由保司渠道办理。</small>
+            <button
+              v-if="!proposal.intent"
+              class="v-btn"
+              :class="{ primary: selectedCustomer && !info.needsQuote }"
+              :disabled="!selectedCustomer"
+            >记录意向</button>
+            <button
+              v-else-if="canTransfer"
+              class="v-btn primary"
+              :disabled="info.needsQuote || !selectedCustomer || paper?.verification !== 'ready'"
+            >
+              转保司投保
+            </button>
+            <p v-else>请由获交接授权的经办人办理。</p>
+          </fieldset>
+        </form>
+        <button
+          class="v-btn"
+          :class="{ primary: info.needsQuote }"
+          :disabled="busy"
+          @click="emit('revise')"
+        >
+          调整方案 · 重新询价
+        </button>
+      </template>
+      <p v-else-if="!canEdit">请联系原经办人办理。</p>
+      <p v-else>本版只读，请核实最新版本 V{{ info.latestVersion }} 的资料后再办理。</p>
+      <small v-if="saving" role="status">正在提交本版资料，请勿重复办理。</small>
+      <div v-else-if="saveError" role="alert" class="gg-error">{{ saveError }}</div>
     </section>
   </div>
   <section v-else-if="evidence && handoff" ref="receiptPanel" class="v-card v-receipt">
@@ -441,13 +534,15 @@ async function submit() {
       <h2 ref="receiptHeading" tabindex="-1">保司回执 · 只读核验</h2>
       <div class="v-row">
         <span :class="evidence.verified ? 'v-tag' : 'v-warn'">{{ evidence.verification_summary }}</span>
-        <button class="v-btn" :disabled="busy" @click="submit">按原流水查单</button>
+        <button v-if="canRefresh" class="v-btn" :disabled="busy" @click="refreshProgress">刷新办理进度</button>
         <button class="v-link" @click="returnToHandoff">返回交接</button>
       </div>
     </div>
     <div v-if="error" class="gg-error" role="alert">{{ error }}</div>
     <p v-if="notice" role="status">{{ notice }}</p>
+    <small v-if="canRefresh">按原流水读取已收回执，不会确认保费或重复投保。</small>
     <div class="receipt-refs">
+      <strong>{{ info.customerName }} · {{ proposal.quote.region }}</strong>
       <strong>建议书 {{ keyOf(proposal) }}</strong>
       <span>交接 {{ handoff.handoff_id }}</span>
       <span>保单 {{ handoff.policy_no || '未返回' }}</span>
@@ -538,12 +633,172 @@ async function submit() {
     <p v-else>本次回执未附资金流水。</p>
     <small>仅展示保司回传记录。到账与结案状态请以保司确认为准。</small>
   </section>
-  <section v-else class="v-card">
-    当前版本暂无可核验的回执明细，可返回跟进查看进度。
-    <button class="v-btn" @click="emit('navigate', 'follow')">返回跟进</button>
+  <section v-else class="v-card receipt-empty" data-testid="receipt-empty">
+    <div class="v-row">
+      <h2>{{ emptyReceipt[0] }}</h2>
+      <small>{{ info.customerName }} · {{ proposal.quote.region }} · {{ keyOf(proposal) }}</small>
+    </div>
+    <p>{{ emptyReceipt[1] }}</p>
+    <div class="v-actions">
+      <button v-if="canRefresh" class="v-btn" :disabled="busy" @click="refreshProgress">刷新办理进度</button>
+      <button class="v-btn" @click="returnToHandoff">返回跟进</button>
+    </div>
+    <p v-if="notice" role="status">{{ notice }}</p>
+    <p v-if="error" role="alert" class="gg-error">{{ error }}</p>
   </section>
 </template>
 <style scoped>
+.follow {
+  gap: 14px;
+}
+.identity {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  gap: 10px;
+}
+.identity svg,
+.context b,
+.transfer [role='status'] {
+  color: var(--primary);
+}
+.identity .context,
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+.identity .context {
+  margin-top: 3px;
+  gap: 2px 10px;
+}
+.identity .v-btn,
+.transfer .v-btn {
+  min-height: 36px;
+  padding: 7px 13px;
+  border-radius: 6px;
+}
+.identity .primary svg {
+  color: white;
+}
+.transfer {
+  padding: 18px 20px;
+  gap: 11px;
+}
+.transfer .v-tag {
+  border-radius: 5px;
+  font-size: 13px;
+  padding: 3px 10px;
+}
+.transfer .guidance {
+  color: var(--ink);
+}
+.transfer .v-actions {
+  gap: 12px;
+}
+.transfer .neutral {
+  background: #eef2f8;
+  color: #43546d;
+}
+.intent,
+.premium {
+  background: #f4f7fc;
+  color: var(--ink);
+}
+.premium {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 12px;
+  padding: 12px 14px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.premium b {
+  display: block;
+  font-size: 19px;
+  color: var(--ink);
+}
+.premium strong {
+  color: #874711;
+  font-size: 15px;
+  margin-left: auto;
+}
+.references,
+.timeline {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.timeline h3 {
+  font-size: 14px;
+}
+.events {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 0 5px;
+}
+.events li {
+  position: relative;
+  padding: 0 0 14px 16px;
+  border-left: 1px solid var(--line);
+}
+.events li::before {
+  content: '';
+  position: absolute;
+  left: -5px;
+  top: 6px;
+  background: #9dafc5;
+  border-radius: 50%;
+  width: 9px;
+  height: 9px;
+}
+.events li:last-child {
+  padding-bottom: 0;
+  border-left-color: transparent;
+}
+.events li:last-child::before {
+  background: var(--primary);
+  box-shadow: 0 0 0 3px var(--v-soft);
+}
+.proposal {
+  gap: 10px;
+}
+.proposal > .notes {
+  padding: 12px 20px;
+  display: block;
+}
+@media screen and (max-width: 880px) {
+  .proposal {
+    order: 1;
+  }
+}
+@media screen and (max-width: 525px) {
+  .transfer,
+  .proposal > .notes {
+    padding: 14px;
+  }
+  .identity {
+    padding: 10px 14px;
+    gap: 7px;
+  }
+  .identity .v-actions {
+    gap: 5px 8px;
+  }
+  .premium strong {
+    margin-left: 0;
+    font-size: 14px;
+  }
+  .premium {
+    gap: 3px 8px;
+    padding: 10px;
+  }
+  .premium b {
+    font-size: 17px;
+  }
+}
 .transfer,
 .notes,
 .v-receipt {
@@ -553,7 +808,7 @@ async function submit() {
   cursor: pointer;
   color: var(--v-primary, #2456a6);
 }
-.references {
+.references dl {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 7px 16px;
@@ -568,7 +823,7 @@ async function submit() {
   color: var(--ink);
   user-select: all;
 }
-.attention {
+.urgent {
   background: #fff2d8;
   color: #814411;
 }
@@ -593,6 +848,7 @@ async function submit() {
 }
 @media print {
   .transfer,
+  .identity,
   .notes,
   .v-receipt {
     display: none !important;

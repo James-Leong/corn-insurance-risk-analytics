@@ -265,7 +265,7 @@ def test_unsupported_price_field_isolated_from_live_and_frozen_contracts(api, in
         == 409
     )
     state = api.get("workspace").json()
-    assert state["warnings"] and state["proposals"] == [other]
+    assert state["warnings"] and state["proposals"] == [{**other, "latest_version": 1}]
     assert state["handoffs"] == [h]
     assert post(api, "handoffs/" + h["handoff_id"] + "/query") == h
     assert (
@@ -411,7 +411,10 @@ def test_handoff_requires_current_authority(api, change):
         403 if change == "customer" else 409
     )
     assert not execute("SELECT * FROM v3_handoffs")
-    if change == "expired":
+    if change in ("revoked", "terms", "cutoff"):
+        updated = api.get(path(p)).json()
+        assert not updated["archived"] and not updated["catalog_match"] and not updated["available"]
+    if change in ("expired", "cutoff"):
         p["comparison"]["rows"][1]["expired"] = True
         assert api.get(path(p)).json()["quote"]["expired"]
     assert api.get(path(p)).json()["comparison"] == p["comparison"]
@@ -428,6 +431,7 @@ def test_no_false_acceptance_or_poll_progress(api, delivery, status):
     assert h["status"] == status
     assert bool(h["acceptance_no"]) == (delivery == "accepted")
     for _ in range(3):
+        assert api.get("handoffs/" + h["handoff_id"]).json() == h
         assert post(api, "handoffs/" + h["handoff_id"] + "/query") == h
     assert deliver(api, p) == h and len(execute("SELECT * FROM v8_channel_dispatch")) == 1
     assert api.get("workspace").json()["handoffs"] == [h]
@@ -542,7 +546,22 @@ def test_corrupt_proposal_isolated_from_other_records(api):
     second = plan(api)
     execute("UPDATE v3_proposals SET payload='{}' WHERE proposal_id=?", first["proposal_id"])
     state = api.get("workspace").json()
-    assert state["warnings"] and state["proposals"] == [second]
+    assert state["warnings"] and state["proposals"] == [{**second, "latest_version": 1}]
+
+
+def test_isolated_latest_revision_does_not_promote_readable_revision(api):
+    p = plan(api)
+    post(api, "proposals", **body(quote(api)), proposal_id=p["proposal_id"], expected_version=1)
+    execute(
+        "UPDATE v3_proposals SET payload=? WHERE proposal_id=? AND version=2",
+        json.dumps({"reason": "isolated-private-note"}),
+        p["proposal_id"],
+    )
+    state = api.get("workspace").json()
+    assert state["warnings"] and "isolated-private-note" not in json.dumps(state)
+    assert state["proposals"] == [{**p, "latest_version": 2}]
+    request = {"customer_ref": "CRM-001", "request_id": uid()}
+    assert api.post(path(p) + "/intent", json=request).status_code == 409
 
 
 @pytest.mark.parametrize("literal", ["NaN", "Infinity", "1e500"])
@@ -554,3 +573,199 @@ def test_nonfinite_values_fail_as_input_errors(api, literal):
     )
     assert response.status_code == 422
     assert api.get("workspace?mode=redirect").status_code == 422
+
+
+def test_catalog_clock_and_wall_time_expire_independently(api, monkeypatch):
+    from app.platform import sales_clock_v8
+
+    key = uid()
+    q = quote(api, request_id=key)
+    assert q["issued_at"] == "2026-10-16T18:00:00+08:00"
+    assert q["expires_at"] == "2026-10-17T18:00:00+08:00"
+    until = datetime.fromisoformat(q["valid_until"])
+    assert until - datetime.fromisoformat(q["recorded_at"]) == timedelta(hours=24)
+    assert not q["expired"]
+    p = post(api, "proposals", **body(q))
+    assert q["issued_at"] <= p["created_at"] < q["expires_at"]
+    assert p["comparison"]["rows"][1]["valid_until"] == q["valid_until"]
+    assert intent(api, p)["intent"]
+
+    class AtDeadline(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return until.astimezone(tz)
+
+    monkeypatch.setattr(sales_clock_v8, "datetime", AtDeadline)
+    assert quote(api, request_id=key) == {**q, "expired": True}
+    assert api.get(path(p)).json()["quote"]["expired"]
+    assert api.post(path(p) + "/handoff", json={"request_id": uid()}).status_code == 409
+
+
+def test_business_clock_can_close_a_quote_before_the_real_deadline(api):
+    p = intent(api, plan(api))
+    execute("UPDATE v8_clock SET business_at='2026-10-17T18:00:00+08:00'")
+    assert api.get(path(p)).json()["quote"]["expired"]
+    assert api.post(path(p) + "/handoff", json={"request_id": uid()}).status_code == 409
+    execute("UPDATE v8_clock SET business_at='2026-10-18T20:00:00+08:00'")
+    assert quote(api)["expires_at"] == "2026-10-19T00:00:00+08:00"
+    execute("UPDATE v8_bases SET expires_at='2026-10-18T21:00:00+08:00'")
+    q = quote(api)
+    assert q["expires_at"] == "2026-10-18T21:00:00+08:00"
+    assert datetime.fromisoformat(q["valid_until"]) - datetime.fromisoformat(
+        q["recorded_at"]
+    ) == timedelta(hours=1)
+
+
+@pytest.mark.parametrize("has_intent", [False, True])
+def test_legacy_dates_projected_read_only_without_reactivating(api, has_intent):
+    p = plan(api)
+    assert p["available"] and p["catalog_match"] and not p["archived"]
+    if has_intent:
+        intent(api, p)
+    raw = json.loads(execute("SELECT payload FROM v3_proposals")[0]["payload"])
+    raw.pop("recorded_at")
+    raw["created_at"] = "2026-12-21T01:00:05+00:00"
+    for row in (raw["quote"], raw["comparison"]["rows"][1]):
+        row.pop("recorded_at")
+        row.pop("valid_until")
+        row.update(issued_at="2026-12-21T01:00:00+00:00", expires_at="2026-12-22T01:00:00+00:00")
+    execute("UPDATE v3_proposals SET payload=?", json.dumps(raw))
+    result = api.get(path(p)).json()
+    assert result["archived"] and result["catalog_match"]
+    assert api.get("workspace").json()["proposals"] == [{**result, "latest_version": 1}]
+    if has_intent:
+        assert api.post(path(p) + "/handoff", json={"request_id": uid()}).status_code == 409
+        assert not execute("SELECT * FROM v3_handoffs")
+    else:
+        request = {"customer_ref": "CRM-001", "request_id": uid()}
+        assert api.post(path(p) + "/intent", json=request).status_code == 409
+        assert not execute("SELECT * FROM v3_intents")
+    assert not result["available"]
+    assert result["quote"]["expired"]
+    assert result["quote"]["issued_at"] <= result["created_at"] < result["quote"]["expires_at"]
+    assert result["quote"]["expires_at"] == "2026-10-17T18:00:00+08:00"
+    assert result["comparison"]["rows"][1]["expires_at"] == result["quote"]["expires_at"]
+    assert json.loads(execute("SELECT payload FROM v3_proposals")[0]["payload"]) == raw
+
+
+def test_live_clock_uses_real_utc_only(monkeypatch):
+    from app.platform.sales_clock_v8 import issue_times
+
+    monkeypatch.setattr(get_settings(), "app_env", "production")
+    before = datetime.now(UTC)
+    result = issue_times({"business_at": "2026-10-16T18:00:00+08:00"}, True)
+    assert set(result) == {"issued_at", "expires_at"}
+    issued = datetime.fromisoformat(result["issued_at"])
+    assert before <= issued <= datetime.now(UTC)
+    assert datetime.fromisoformat(result["expires_at"]) - issued == timedelta(hours=24)
+
+
+def test_revision_and_handoff_follow_project_clock(api):
+    first = plan(api)
+    second = post(
+        api, "proposals", **body(quote(api)), proposal_id=first["proposal_id"], expected_version=1
+    )
+    assert first["created_at"] == second["created_at"] == first["quote"]["issued_at"]
+    execute("UPDATE v8_clock SET business_at='2026-10-16T20:00:00+08:00'")
+    intent(api, second)
+    assert (
+        execute("SELECT created_at FROM v3_intents")[0]["created_at"] == "2026-10-16T20:00:00+08:00"
+    )
+    execute("UPDATE v8_clock SET business_at='2026-10-16T21:00:00+08:00'")
+    assert deliver(api, second)["updated_at"] == "2026-10-16T21:00:00+08:00"
+
+
+@pytest.mark.parametrize("when", ["2026-10-19T00:00:00+08:00", "2026-10-16T18:00:00+08:00"])
+def test_early_or_closed_clock_invalidates_all_quote_views(api, when):
+    execute("UPDATE v8_clock SET business_at='2026-10-16T19:00:00+08:00'")
+    key = uid()
+    q = quote(api, request_id=key)
+    p = intent(api, post(api, "proposals", **body(q, quote(api, basis=LOW))))
+    execute("UPDATE v8_clock SET business_at=?", when)
+    assert quote(api, request_id=key)["expired"]
+    for row in [api.get(path(p)).json(), api.get("workspace").json()["proposals"][0]]:
+        assert row["quote"]["expired"]
+        assert all(item["expired"] for item in row["comparison"]["rows"][1:])
+    assert api.post("compare", json=comparison(q)).status_code == 409
+    assert api.post(path(p) + "/handoff", json={"request_id": uid()}).status_code == 409
+
+
+def test_lost_legacy_response_replays_original_offer_as_expired(api):
+    key = uid()
+    old = quote(api, request_id=key)
+    old.pop("recorded_at")
+    old.pop("valid_until")
+    old.update(issued_at="2026-12-21T01:00:00+00:00", expires_at="2026-12-22T01:00:00+00:00")
+    execute("UPDATE v8_sales_requests SET response=? WHERE request_id=?", json.dumps(old), key)
+    basis = json.loads(execute("SELECT payload FROM v3_quotes")[0]["payload"])["basis"]
+    execute("UPDATE v3_quotes SET payload=?", json.dumps({**old, "basis": basis}))
+    replay = quote(api, request_id=key)
+    assert replay == {
+        **old,
+        "issued_at": "2026-10-16T18:00:00+08:00",
+        "expires_at": "2026-10-17T18:00:00+08:00",
+        "expired": True,
+    }
+    assert len(execute("SELECT * FROM v3_quotes")) == 1
+    assert api.post("proposals", json=body(replay)).status_code == 409
+
+
+def test_legacy_sample_in_sale_window_keeps_dates_but_is_read_only(api):
+    key = uid()
+    q = quote(api, request_id=key)
+    p = post(api, "proposals", **body(q))
+    raw = json.loads(execute("SELECT payload FROM v3_proposals")[0]["payload"])
+    raw.pop("recorded_at")
+    raw["created_at"] = "2026-10-16T10:00:02+00:00"
+    for row in [q, raw["quote"], raw["comparison"]["rows"][1]]:
+        row.pop("recorded_at")
+        row.pop("valid_until")
+        row.update(issued_at="2026-10-16T10:00:01+00:00", expires_at="2026-10-17T10:00:01+00:00")
+    execute("UPDATE v3_proposals SET payload=?", json.dumps(raw))
+    execute("UPDATE v3_quotes SET payload=?", json.dumps({**q, "basis": raw["basis"]}))
+    execute("UPDATE v8_sales_requests SET response=? WHERE request_id=?", json.dumps(q), key)
+    saved = api.get(path(p)).json()
+    assert saved["archived"] and saved["catalog_match"] and not saved["available"]
+    assert saved["created_at"] == raw["created_at"]
+    assert saved["quote"] == quote(api, request_id=key) == {**q, "expired": True}
+    request = {"customer_ref": "CRM-001", "request_id": uid()}
+    assert api.post(path(p) + "/intent", json=request).status_code == 409
+    assert not execute("SELECT * FROM v3_intents")
+
+
+@pytest.mark.parametrize("clock", [None, "invalid"])
+def test_clock_failure_closes_sales_without_hiding_existing_handoffs(api, clock):
+    p = intent(api, plan(api))
+    h = deliver(api, p)
+    pending = intent(api, plan(api))
+    if clock:
+        execute("UPDATE v8_clock SET business_at=?", clock)
+    else:
+        execute("DELETE FROM v8_clock")
+    state = api.get("workspace").json()
+    assert not state["bases"] and state["handoffs"] == [h]
+    assert len(state["proposals"]) == 2
+    assert all(not item["available"] and item["quote"]["expired"] for item in state["proposals"])
+    assert api.get("handoffs/" + h["handoff_id"]).json() == h
+    assert api.post(path(pending) + "/handoff", json={"request_id": uid()}).status_code == 409
+
+
+def test_trusted_portal_keeps_real_dates_and_rejects_demo_quotes(api, monkeypatch):
+    from app.platform import portal_v3
+
+    demo = intent(api, plan(api))
+    monkeypatch.setattr(get_settings(), "app_env", "production")
+    handle = portal_v3.verified_employee.set("EMP-001")
+    try:
+        assert api.get("workspace").status_code == 401
+        session = post(api, "session/portal")
+        api.headers["Authorization"] = "Bearer " + session["token"]
+        assert api.post(path(demo) + "/handoff", json={"request_id": uid()}).status_code == 409
+        before = datetime.now(UTC)
+        p = intent(api, plan(api))
+        h = deliver(api, p)
+        assert not p["archived"] and "recorded_at" not in p and "valid_until" not in p["quote"]
+        for value in (p["quote"]["issued_at"], p["created_at"], h["updated_at"]):
+            assert before <= datetime.fromisoformat(value) <= datetime.now(UTC)
+    finally:
+        portal_v3.verified_employee.reset(handle)

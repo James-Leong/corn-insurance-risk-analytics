@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { useAvailability } from './pilot'
+import { useFollowState } from './followState'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { DecisionDashboard, DecisionFutures, MarketCard } from './decisionTypes'
-import { v3, keyOf, price, status, type Workspace, type Proposal } from './v3'
+import { v3, keyOf, price, type Workspace, type Proposal } from './v3'
 import MarketTrendV6 from './MarketTrendV6.vue'
 import Icon from './Icon.vue'
 import JudgmentEditor from './JudgmentEditor.vue'
@@ -165,52 +165,20 @@ const policies = computed(() =>
     .sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)))
     .slice(0, 3),
 )
-const { needsQuote } = useAvailability(() => props.workspace)
-const queue = computed(() => {
+const follow = useFollowState(() => props.workspace)
+const tasks = computed(() => {
   const w = props.workspace
   if (!w) return []
-  const transfers = new Map(w.handoffs.map((h) => [keyOf(h), h]))
-  const versions = new Map<string, Proposal>()
-  for (const p of w.proposals) {
-    const latest = versions.get(p.proposal_id)
-    if (!latest || p.version > latest.version) versions.set(p.proposal_id, p)
-  }
   return w.proposals
-    .filter((p) => p.handoff_id || versions.get(p.proposal_id) === p)
-    .map((p) => {
-      const h = transfers.get(keyOf(p))
-      const anomaly = h?.status === 'settled' && h.evidence?.verified === false
-      const action = anomaly
-        ? '回执待核实'
-        : h
-          ? status(h.status)
-          : p.handoff_id
-            ? '原单待核实'
-            : needsQuote(p)
-              ? '待重新询价'
-              : p.intent
-                ? '意向待转交'
-                : ''
-      const priority =
-        anomaly ||
-        (!h && !!p.handoff_id) ||
-        ['pending', 'unverified', 'supplement', 'quote_changed', 'transferred'].includes(h?.status || '')
-      return {
-        p,
-        action,
-        priority,
-        date: h?.updated_at || p.created_at,
-        active: !!action && (!h || h.status !== 'settled' || anomaly),
-      }
+    .flatMap((p) => {
+      const { latest, handoff, state, needsQuote, priority } = follow(p)
+      if (!p.handoff_id && (!latest || (!needsQuote && !p.intent))) return []
+      if (handoff?.status === 'settled' && handoff.evidence?.verified !== false) return []
+      const action = p.handoff_id || needsQuote ? state : '意向待转交'
+      return [{ p, action, priority: priority === 0, date: handoff?.updated_at || p.created_at }]
     })
-    .sort(
-      (a, b) =>
-        Number(b.priority) - Number(a.priority) ||
-        Number(b.active) - Number(a.active) ||
-        b.date.localeCompare(a.date),
-    )
+    .sort((a, b) => Number(b.priority) - Number(a.priority) || b.date.localeCompare(a.date))
 })
-const tasks = computed(() => queue.value.filter((x) => x.active))
 const pending = computed(() => tasks.value.filter((x) => x.priority).length)
 const linked = computed(() => props.workspace?.handoffs.length)
 const followRows = computed(() => tasks.value.slice(0, 4))

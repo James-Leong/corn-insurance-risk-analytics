@@ -19,8 +19,12 @@ defineProps<{ basis: Basis; tons: number; archived?: boolean }>()
       <div>可售依据号 {{ basis.basis_id }}</div>
       <div>产品回执 {{ basis.receipt_id }}</div>
       <div>有效期（北京时间）{{ time(basis.adopted_at) }} 至 {{ time(basis.expires_at) }}</div>
-      <div>可保 {{ basis.product.tons_options.join(' / ') }} 吨 · 五日结算均价</div>
-      <div>{{ basis.product.regions.join('、') }} · 拟售期 {{ basis.product.sale_periods.join('、') }}</div>
+      <div v-if="basis.product.tons_options?.length">
+        可保 {{ basis.product.tons_options.join(' / ') }} 吨 · 五日结算均价
+      </div>
+      <div v-if="basis.product.regions?.length && basis.product.sale_periods?.length">
+        {{ basis.product.regions.join('、') }} · 拟售期 {{ basis.product.sale_periods.join('、') }}
+      </div>
     </details>
   </section>
 </template>

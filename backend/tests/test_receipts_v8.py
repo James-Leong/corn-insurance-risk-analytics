@@ -278,3 +278,56 @@ def test_external_adjustment_and_missing_cash_are_independent(case):
     assert e["adjustment_amount"] == -70 and e["paid_amount"] is None and not e["verified"]
     assert send("paid", settlement={"funds": [{"fund_no": "PAY-01", "amount": 2600}]})["accepted"]
     assert read()["evidence"]["verified"]
+
+
+def test_generated_receipts_follow_contract_schedule(case):
+    from datetime import datetime
+
+    read, send = case
+    for stage in (
+        "accepted",
+        "issued",
+        "progress",
+        "four",
+        "five",
+        "assessment",
+        "approval",
+        "paid",
+    ):
+        assert send(stage)["accepted"]
+    times = [datetime.fromisoformat(row["created_at"]) for row in read()["receipts"]]
+    assert times == sorted(times)
+    assert datetime.fromisoformat("2026-10-16T18:00:00+08:00") <= times[0]
+    assert times[1] < datetime.fromisoformat("2026-10-19T00:00:00+08:00")
+    assert times[2] >= datetime.fromisoformat("2026-10-23T18:00:00+08:00")
+
+
+def test_legacy_local_receipts_replay_without_shifting_imported_times(case):
+    read, send = case
+    old = "2026-12-21T01:00:00+00:00"
+    assert send("accepted", occurred_at=old)["accepted"]
+    assert send("issued", occurred_at=old)["accepted"]
+    assert send("progress", occurred_at=old)["accepted"]
+    assert send("four", event_id="EXTERNAL-01", occurred_at=old)["accepted"]
+    with store.transaction() as conn:
+        raw = json.loads(conn.execute("SELECT payload FROM v3_proposals").fetchone()["payload"])
+        raw.pop("recorded_at")
+        raw["created_at"] = old
+        for row in [raw["quote"], *raw["comparison"]["rows"][1:]]:
+            row.pop("recorded_at")
+            row.pop("valid_until")
+            row.update(issued_at=old, expires_at="2026-12-22T01:00:00+00:00")
+        conn.execute("UPDATE v3_proposals SET payload=?", (json.dumps(raw),))
+    replay = read()
+    assert replay == read()
+    assert [row["created_at"][:10] for row in replay["receipts"]] == [
+        "2026-10-16",
+        "2026-10-16",
+        "2026-10-23",
+        "2026-12-21",
+    ]
+    assert replay["updated_at"] == old
+    assert len(replay["evidence"]["fixings"]) == 4
+    with store.transaction() as conn:
+        for row in conn.execute("SELECT payload FROM v3_core_receipts").fetchall():
+            assert json.loads(row["payload"])["occurred_at"] == old

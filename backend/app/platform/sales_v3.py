@@ -2,14 +2,22 @@
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from fastapi import HTTPException
 
 from app.platform import catalog_v8 as catalog
 from app.platform import core_v3 as core
 from app.platform import mock_core_v3, receipts_v8, sales_advice, selections_v8, store
-from app.platform.portal_v3 import reject
+from app.platform.portal_v3 import local_demo, reject
+from app.platform.sales_clock_v8 import (
+    expired,
+    issue_times,
+    project_archive,
+    project_old_quote,
+    project_time,
+    stamp,
+)
 
 PROPOSALS = """
 SELECT p.*,i.customer_ref,h.handoff_id
@@ -69,20 +77,6 @@ def once(conn, user, operation, request, create):
     return result
 
 
-def stamp(value):
-    try:
-        result = datetime.fromisoformat(value)
-        if result.utcoffset() is not None:
-            return result
-    except (TypeError, ValueError):
-        pass
-    reject(409, "无法确认计费时间，请重新询价")
-
-
-def expired(q):
-    return q["status"] == "quoted" and stamp(q.get("expires_at")) <= datetime.now(UTC)
-
-
 def matches(original, current):
     # business_at is a moving clock, not part of the underlying terms.
     return current and {**original, "business_at": current["business_at"]} == current
@@ -123,12 +117,13 @@ def trial_row(basis, selection):
 
 def quote(conn, user, request, *, trial=False):
     project = user["project_id"]
+    basis = None
 
     def issue():
+        nonlocal basis
         basis = catalog.resolve(conn, project, request.basis_id)
         q = trial_row(basis, terms(basis, request, request.insured_tons))
         rate = None if trial else catalog.quote_rate(conn, project, request.basis_id)
-        issued = datetime.now(UTC)
         if rate is not None:
             official = core.identifier("OFFER")
             q.update(
@@ -137,10 +132,9 @@ def quote(conn, user, request, *, trial=False):
                 premium=core.total(rate, request.insured_tons),
                 official_quote_id=official,
                 source_id=official,
-                expires_at=(issued + timedelta(hours=24)).isoformat(),
             )
         if q["premium"] is not None:
-            q.update(quote_id=core.identifier("QT"), issued_at=issued.isoformat())
+            q.update(quote_id=core.identifier("QT"), **issue_times(basis, rate is not None))
             conn.execute(
                 "INSERT INTO v3_quotes(quote_id,project_id,actor_id,payload) VALUES (?,?,?,?)",
                 (q["quote_id"], project, user["id"], encode({**q, "basis": basis})),
@@ -148,7 +142,19 @@ def quote(conn, user, request, *, trial=False):
         return q
 
     result = once(conn, user, "trial" if trial else "quote", request, issue)
-    return {**result, "expired": expired(result)}
+    if basis is None and local_demo() and result.get("quote_id"):
+        # An old request must never grant a new lifetime to an archived offer.
+        if "recorded_at" not in result:
+            row = conn.execute(
+                "SELECT payload FROM v3_quotes WHERE quote_id=? AND project_id=? AND actor_id=?",
+                (result["quote_id"], project, user["id"]),
+            ).fetchone()
+            if not row:
+                reject(409, "无法核对旧版计费记录，请重新询价")
+            project_old_quote(result, json.loads(row["payload"])["basis"])
+            return result
+    at = basis["business_at"] if basis else project_time(conn, project)
+    return {**result, "expired": expired(result, at)}
 
 
 def current_quote(conn, user, key, basis, selection):
@@ -159,19 +165,24 @@ def current_quote(conn, user, key, basis, selection):
     if not row:
         reject(404, "计费记录不存在或无权使用")
     q = json.loads(row["payload"])
-    if (
-        not isinstance(q, dict)
-        or set(q) != set(trial_row(basis, selection)) | {"basis"}
-        or not isinstance(q["basis"], dict)
-    ):
+    fields = set(trial_row(basis, selection)) | {"basis"}
+    if local_demo() and isinstance(q, dict):
+        fields.add("recorded_at")
+        if q.get("status") == "quoted":
+            fields.add("valid_until")
+    if not isinstance(q, dict) or set(q) != fields or not isinstance(q["basis"], dict):
         reject(409, "计费记录不完整，请重新询价")
+    original = q.pop("basis")
     if (
         q["quote_id"] != key
-        or not matches(q.pop("basis"), basis)
+        or not matches(original, basis)
+        or (local_demo() and stamp(q["issued_at"]) != stamp(original.get("business_at")))
         or any(q[k] != v for k, v in selection.items())
     ):
         reject(409, "报价和所选档位、条款或数量不一致，请重新询价")
-    if expired(q) or stamp(q["issued_at"]) > datetime.now(UTC):
+    if expired(q, basis["business_at"]) or stamp(
+        q.get("recorded_at", q["issued_at"])
+    ) > datetime.now(UTC):
         reject(409, "报价已过期或时间异常，请重新询价")
     if (
         q["status"] not in ("trial", "quoted")
@@ -188,7 +199,7 @@ def current_quote(conn, user, key, basis, selection):
     return q
 
 
-def flag_deadlines(conn, project, plans):
+def flag_deadlines(conn, project, plans, business_at):
     """A shortened deadline can invalidate a quote, never rewrite a frozen price or term."""
     references = {}
     for p in plans:
@@ -206,7 +217,7 @@ def flag_deadlines(conn, project, plans):
             records = references.get((row["actor_id"], row["quote_id"]), [])
             try:
                 current = json.loads(row["payload"])
-                disabled = current["status"] != "quoted" or expired(current)
+                disabled = current["status"] != "quoted" or expired(current, business_at)
             except (HTTPException, KeyError, TypeError, ValueError):
                 disabled = True
             for q in records:
@@ -276,7 +287,7 @@ def comparison(conn, user, request, selection_id=None):
     return result, selection, bases
 
 
-def unpack(row, bases, *, progress_only=False):
+def unpack(row, bases, business_at, *, progress_only=False):
     if not row:
         reject(404, "建议书不存在或无权查看")
     p = json.loads(row["payload"])
@@ -316,13 +327,17 @@ def unpack(row, bases, *, progress_only=False):
         if p.get("advice") and p["advice"].get("model_tons") is not None:
             del p["advice"]
     for q in [p["quote"], *p["comparison"]["rows"]]:
-        q["expired"] = expired(q)
+        q["expired"] = expired(q, business_at)
+    archived = project_archive(p)
+    catalog_match = bool(matches(p["basis"], bases.get(p["basis_id"])))
     return {
         **p,
         "customer_ref": row["customer_ref"],
         "intent": row["customer_ref"] is not None,
         "handoff_id": row["handoff_id"],
-        "available": bool(matches(p["basis"], bases.get(p["basis_id"]))),
+        "archived": archived,
+        "catalog_match": catalog_match,
+        "available": not archived and catalog_match,
     }
 
 
@@ -337,10 +352,11 @@ def proposal(conn, user, key, version, *, latest=False):
         sql += " AND p.version=?"
         params.append(version)
     row = conn.execute(sql + " ORDER BY p.version DESC LIMIT 1", params).fetchone()
-    result = unpack(row, {b["basis_id"]: b for b in catalog.bases(conn, project)})
-    flag_deadlines(conn, project, [result])
-    if result["version"] != version:
+    if row and row["version"] != version:
         reject(409, "已有更新版本，请刷新后操作")
+    at = project_time(conn, project)
+    result = unpack(row, {b["basis_id"]: b for b in catalog.bases(conn, project)}, at)
+    flag_deadlines(conn, project, [result], at)
     return result
 
 
@@ -380,14 +396,17 @@ def save(conn, user, request):
             old = proposal(conn, user, request.proposal_id, request.expected_version, latest=True)
             if old["handoff_id"]:
                 reject(409, "已交接的建议书只能按原流水跟进，请另建")
-            if stamp(q["issued_at"]) < stamp(old["created_at"]):
+            if stamp(q.get("recorded_at", q["issued_at"])) < stamp(
+                old.get("recorded_at", old["created_at"])
+            ):
                 reject(409, "改版请重新询价")
             key, version = old["proposal_id"], old["version"] + 1
+        recorded = core.now()
         result = {
             "proposal_id": key,
             "version": version,
             "actor_id": user["id"],
-            "created_at": core.now(),
+            "created_at": basis["business_at"] if local_demo() else recorded,
             "selected": chosen,
             "basis": basis,
             "basis_id": chosen["basis_id"],
@@ -399,6 +418,8 @@ def save(conn, user, request):
             "matched_basis_ids": selection["basis_ids"] if selection else [],
             "reason": request.reason,
         }
+        if local_demo():
+            result["recorded_at"] = recorded
         if advice:
             result["advice"] = advice
         if selection and selection.get("has_forecast"):
@@ -413,7 +434,7 @@ def save(conn, user, request):
                 user["id"],
                 request.quote_id,
                 comp["selection_id"],
-                result["created_at"],
+                recorded,
                 encode(result),
             ),
         )
@@ -440,7 +461,13 @@ def intent(conn, user, key, version, request):
                 reject(409, "当前档位条件有变，请重新询价")
             conn.execute(
                 "INSERT INTO v3_intents(proposal_id,version,customer_ref,actor_id,created_at) VALUES(?,?,?,?,?)",
-                (key, version, request.customer_ref, user["id"], core.now()),
+                (
+                    key,
+                    version,
+                    request.customer_ref,
+                    user["id"],
+                    project_time(conn, user["project_id"]) or core.now(),
+                ),
             )
         return {"proposal_id": key, "version": version}
 
@@ -464,6 +491,8 @@ def transfer(user, key, version, request):
             check_customer(conn, user, p["customer_ref"])
             if not p["available"]:
                 reject(409, "可售条件已变更，请重新询价")
+            if p["quote"]["expired"]:
+                reject(409, "报价已过期，请重新询价")
             q = current_quote(conn, user, p["quote"]["quote_id"], p["basis"], p["selected"])
             rows = [r for r in p["comparison"]["rows"] if r["quote_id"] == q["quote_id"]]
             if (
@@ -478,11 +507,21 @@ def transfer(user, key, version, request):
             ):
                 reject(409, "请使用与选中条件一致的有效正式报价交接")
             channel = catalog.channel(conn, project)
+            if local_demo():
+                channel["business_at"] = project_time(conn, project)
             handoff = core.identifier("HO")
             conn.execute(
                 "INSERT INTO v3_handoffs(handoff_id,proposal_id,version,project_id,actor_id,channel_id,created_at)"
                 " VALUES (?,?,?,?,?,?,?)",
-                (handoff, key, version, project, user["id"], channel["channel_id"], core.now()),
+                (
+                    handoff,
+                    key,
+                    version,
+                    project,
+                    user["id"],
+                    channel["channel_id"],
+                    channel.get("business_at") or core.now(),
+                ),
             )
             outbound = (
                 channel,
@@ -530,7 +569,8 @@ def query(conn, user, handoff_id):
     linked = conn.execute(
         PROPOSALS + " AND h.handoff_id=?", (user["project_id"], handoff_id)
     ).fetchone()
-    return render(conn, user, row, unpack(linked, {}, progress_only=True))
+    at = project_time(conn, user["project_id"])
+    return render(conn, user, row, unpack(linked, {}, at, progress_only=True))
 
 
 def workspace(conn, user, scope):
@@ -539,15 +579,21 @@ def workspace(conn, user, scope):
     project = user["project_id"]
     params = (project, user["id"]) if scope == "mine" else (project,)
     bases = {b["basis_id"]: b for b in catalog.bases(conn, project)}
+    at = project_time(conn, project)
     sql = (
         PROPOSALS
         + (" AND p.actor_id=?" if scope == "mine" else "")
         + " ORDER BY p.created_at DESC,p.version DESC"
     )
     plans, warnings, linked = [], [], {}
+    latest = {}
     for row in conn.execute(sql, params).fetchall():
+        # Count authorized revisions before screening their contents. An isolated
+        # newer revision must never make the last readable one editable again.
+        key = row["proposal_id"]
+        latest[key] = max(latest.get(key, 0), row["version"])
         try:
-            p = unpack(row, bases, progress_only=True)
+            p = unpack(row, bases, at, progress_only=True)
             if p["handoff_id"]:
                 linked[p["handoff_id"]] = p
             if "product" in p:
@@ -560,7 +606,9 @@ def workspace(conn, user, scope):
             warnings.append(
                 f"{row['proposal_id']} V{row['version']} 版本资料异常，已隔离，请核实原记录"
             )
-    flag_deadlines(conn, project, plans)
+    for p in plans:
+        p["latest_version"] = latest[p["proposal_id"]]
+    flag_deadlines(conn, project, plans, at)
     sql = (
         HANDOFFS + (" AND h.actor_id=?" if scope == "mine" else "") + " ORDER BY h.created_at DESC"
     )

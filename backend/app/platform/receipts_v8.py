@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.platform import core_v3, store
 from app.platform.portal_v3 import reject
+from app.platform.sales_clock_v8 import sample_time
 
 
 def require_isolation(*, seed=False):
@@ -513,6 +514,8 @@ def read_receipts(conn, handoff, proposal, user):
         reject(404, "交接流水不存在或无权查看")
     key = handoff["handoff_id"]
     history = _history(conn, key)
+    # Only legacy local samples are projected. Imported channel times remain authoritative.
+    projected = proposal.get("archived") and "recorded_at" in proposal
     result = {
         k: handoff[k]
         for k in ("handoff_id", "proposal_id", "version", "actor_id", "channel_id", "status")
@@ -526,7 +529,7 @@ def read_receipts(conn, handoff, proposal, user):
         acceptance_no=None,
         policy_no=None,
         reason=None,
-        updated_at=handoff["created_at"],
+        updated_at=proposal["created_at"] if projected else handoff["created_at"],
         receipts=[],
         evidence=None,
     )
@@ -543,16 +546,26 @@ def read_receipts(conn, handoff, proposal, user):
         for field in ("draft_no", "acceptance_no", "policy_no", "external_premium"):
             if field in event:
                 result[field] = event[field]
-        result.update(
-            status=event["status"], reason=event.get("reason"), updated_at=event["occurred_at"]
-        )
+        at = event["occurred_at"]
+        if (
+            projected
+            and event["event_id"]
+            == f"EV-{sha256(key.encode()).hexdigest()[:20]}-{event['step_no']}"
+        ):
+            at = sample_time(
+                proposal["created_at"],
+                proposal["product"],
+                event["step_no"],
+                event["status"] == "settled",
+            )
+        result.update(status=event["status"], reason=event.get("reason"), updated_at=at)
         result["receipts"].append(
             {
                 "receipt_id": receipt_id,
                 "event_id": event["event_id"],
                 "status": event["status"],
                 "reason": event.get("reason"),
-                "created_at": event["occurred_at"],
+                "created_at": at,
             }
         )
     if "details" in user["actions"] and history:

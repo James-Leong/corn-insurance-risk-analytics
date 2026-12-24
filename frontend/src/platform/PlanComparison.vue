@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { price, time, type Comparison, type ComparisonRow } from './v3'
+import { price, quoteDeadline, time, type Comparison, type ComparisonRow } from './v3'
 import { feeLabel, limitText, rowKey, useExpiry } from './pilot'
-const props = defineProps<{ data: Comparison; tons: number; internal?: boolean }>()
+const props = defineProps<{
+  data: Comparison
+  tons: number
+  internal?: boolean
+  quoteChanged?: boolean
+  reviewOnly?: boolean
+}>()
 const differentLimits = computed(() =>
   new Set(props.data.rows.filter((r) => r.basis_id).map((r) => limitText(r.product))).size > 1,
 )
-const now = useExpiry(() => props.data.rows.map((r) => r.expires_at))
+const now = useExpiry(() => props.data.rows.map(quoteDeadline))
 const baseline = computed(() =>
   props.data.rows.find((r) => r.basis_id === props.data.selected_basis_id && r.insured_tons === props.tons),
 )
@@ -22,6 +28,10 @@ function signed(n: number | null) {
 }
 function expiry(row: ComparisonRow) {
   return row.expires_at ? time(row.expires_at) : ''
+}
+function label(row: ComparisonRow) {
+  const text = feeLabel(row, now.value, props.quoteChanged && row === baseline.value)
+  return props.reviewOnly && text === '有效报价' ? '原报价 · 仅供回看' : text
 }
 </script>
 <template>
@@ -60,8 +70,8 @@ function expiry(row: ComparisonRow) {
               </small>
             </td>
             <td class="state">
-              <span :class="{ firm: feeLabel(r, now) === '有效报价' }">
-                {{ r.basis_id ? feeLabel(r, now) : '—' }}
+              <span :class="{ firm: label(r) === '有效报价' }">
+                {{ r.basis_id ? label(r) : '—' }}
               </span>
               <small v-if="expiry(r)" class="until" :title="expiry(r)">至 {{ expiry(r) }}</small>
             </td>
@@ -89,7 +99,7 @@ function expiry(row: ComparisonRow) {
     <details v-if="internal" class="records">
       <summary>各档计费来源及有效期（北京时间）</summary>
       <p v-for="r in data.rows.filter((r) => r.basis_id)" :key="rowKey(r)">
-        {{ price(r.guarantee_price) }} 档 · {{ r.insured_tons }} 吨 · {{ feeLabel(r, now) }}　
+        {{ price(r.guarantee_price) }} 档 · {{ r.insured_tons }} 吨 · {{ label(r) }}　
         {{
           r.official_quote_id
             ? '保司报价 ' + r.official_quote_id

@@ -59,7 +59,7 @@ def login_attempt(peer, username):
                 _attempts[key] = (end, _attempts[key][1] - 1)
 
 
-def _local_portal():
+def local_demo():
     settings = get_settings()
     return settings.app_env == "demo" and "app_env" in settings.model_fields_set
 
@@ -74,7 +74,7 @@ EMPLOYEE_ACCOUNTS = {
 
 
 def portal_available():
-    return not _local_portal() and bool(verified_employee.get())
+    return not local_demo() and bool(verified_employee.get())
 
 
 def account_user(conn, employee_id):
@@ -115,12 +115,12 @@ def employee(conn, employee_id):
 
 def digest(token):
     # Exclude pre-login sessions and prevent reuse across authentication modes.
-    domain = b"v3:password" if _local_portal() else b"v3:portal"
+    domain = b"v3:password" if local_demo() else b"v3:portal"
     return hashlib.sha256(domain + b":" + token.encode()).hexdigest()
 
 
 def issue(username=None, password=None):
-    if _local_portal():
+    if local_demo():
         if not username or not password:
             reject(401, "请使用员工账号登录")
         # Avoid holding the shared business lock during password derivation.
@@ -138,7 +138,7 @@ def issue(username=None, password=None):
     token = secrets.token_urlsafe(32)
     expires = (datetime.now(UTC) + timedelta(hours=8)).isoformat()
     with store.transaction() as conn:
-        user = account_user(conn, employee_id) if _local_portal() else employee(conn, employee_id)
+        user = account_user(conn, employee_id) if local_demo() else employee(conn, employee_id)
         conn.execute(
             "INSERT INTO v3_sessions (token_hash,persona,expires_at) VALUES (?,?,?)",
             (digest(token), employee_id, expires),
@@ -161,7 +161,7 @@ def session_info(authorization: str = Header(default="")):
         if not active:
             reject(401, "员工会话已失效")
         employee_id = row["persona"]
-        local = _local_portal()
+        local = local_demo()
         if not local and (not portal_available() or verified_employee.get() != employee_id):
             reject(401, "员工身份与会话不符")
         try:
