@@ -49,7 +49,11 @@ const quote = {
   expires_at: '2026-10-17T10:00:00Z',
   expired: true,
 }
-const row = { ...quote, product, payout: 7500, net: 4450, total: 214450 }
+const uninsured = {
+  basis_id: null, insured_tons: 0, status: 'uninsured', quote_id: null,
+  premium: 0, payout: 0, net: 0, total: 207000,
+}
+const row = { ...quote, product, payout: 7500, net: 4450, total: 211450 }
 const pending = {
   ...row,
   basis_id: 'low',
@@ -83,7 +87,7 @@ const proposal = {
     selected_basis_id: 'mid',
     settlement_price: 2100,
     local_price: 2070,
-    rows: [pending, row],
+    rows: [uninsured, pending, row],
   },
 }
 
@@ -119,6 +123,26 @@ test('逐笔报价按有效期与服务端返回的到期标志分别核对', ()
   assert.ok(expired(q, at))
   assert.ok(expired(quote, at - 1))
   assert.match(feeLabel(row, at), /已到期/)
+})
+test('报价和各档计费按实际期限失效，纸面显示原业务有效期', async t => {
+  const q = { ...quote, expired: false, valid_until: '2099-10-18T10:00:00Z' }
+  const current = { ...row, ...q }
+  const at = Date.parse(q.valid_until)
+  for (const item of [q, current]) {
+    assert.equal(expired(item, at - 1), false)
+    assert.equal(expired(item, at), true)
+    assert.equal(expired({ ...item, expired: true }, at - 1), true)
+    assert.equal(expired({ ...item, valid_until: '' }, at - 1), true)
+  }
+  assert.equal(feeLabel(current, at - 1), '有效报价')
+  assert.equal(feeLabel(current, at, true), '保费有变 · 原报价已到期')
+  globalThis.window = { setTimeout: () => 0 }
+  t.after(() => { delete globalThis.window })
+  const paper = await renderToString(h(Paper, {
+    proposal: { ...proposal, quote: q, comparison: { ...proposal.comparison, rows: [uninsured, current] } },
+  }))
+  assert.match(paper, /原有效期至 2026/)
+  assert.doesNotMatch(paper, /2099|已到期/)
 })
 test('纸面直接还原原情景、各档计费和到期提示，待询价不补零，无内部字段', async () => {
   const paper = await renderToString(h(Paper, { proposal }))

@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   expired,
+  quoteDeadline,
   price,
   type Product,
   type Comparison,
@@ -96,7 +97,7 @@ export function useExpiry(deadlines: () => Array<string | null | undefined>) {
       const expires = Date.parse(value || '')
       if (expires > now.value) next = Math.min(next, expires)
     }
-    if (Number.isFinite(next))
+    if (Number.isFinite(next) && typeof window !== 'undefined')
       timer = window.setTimeout(update, Math.min(2147483647, Math.max(1, next - Date.now())))
   }
   watch(deadlines, update, { immediate: true })
@@ -104,21 +105,22 @@ export function useExpiry(deadlines: () => Array<string | null | undefined>) {
   return now
 }
 export function useAvailability(workspace: () => Workspace | undefined) {
-  const now = useExpiry(() => workspace()?.proposals.map((p) => p.quote.expires_at) ?? [])
+  const now = useExpiry(() => workspace()?.proposals.map((p) => quoteDeadline(p.quote)) ?? [])
   const bases = computed(() => {
     const w = workspace()
     return w ? activeBases(w) : []
   })
   // 可售状态由保司返回。不能将快照不完整误报为撤销，讲解、打印和交接另核原版。
   const ids = computed(() => new Set(workspace()?.bases?.map((b) => b.basis_id)))
-  const inactive = (p: Proposal) => !p.available || !ids.value.has(p.basis_id)
+  const inactive = (p: Proposal) =>
+    !!p.archived || p.catalog_match === false || !p.available || !ids.value.has(p.basis_id)
   const needsQuote = (p: Proposal) =>
     inactive(p) ||
     !!snapshotIssue(p) ||
     p.quote.status !== 'quoted' ||
     !p.quote.official_quote_id ||
     expired(p.quote, now.value)
-  return { bases, inactive, needsQuote }
+  return { bases, inactive, needsQuote, now, ids }
 }
 export const planGroup = (b: Basis) =>
   JSON.stringify([
@@ -139,10 +141,12 @@ export const validPrice = (value: number) =>
   value >= 0 &&
   value <= 100000 &&
   Math.abs(value * 100 - Math.round(value * 100)) < 0.000001
-export function feeLabel(row: ComparisonRow, now: number) {
+export function feeLabel(row: ComparisonRow, now: number, changed = false) {
   if (row.status === 'uninsured') return '不投保'
   if (row.status === 'pending') return '待询价'
   if (row.status === 'trial') return '仅试算'
+  const ended = expired(row, now)
+  if (changed) return ended ? '保费有变 · 原报价已到期' : '保费有变'
   if (row.status === 'expired') return '已过期'
-  return row.expired || !(row.expires_at && Date.parse(row.expires_at) > now) ? '原报价 · 已到期' : '有效报价'
+  return ended ? '原报价 · 已到期' : '有效报价'
 }

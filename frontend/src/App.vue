@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import './platform.css'
 import './v3.css'
 import Icon from './platform/Icon.vue'
@@ -9,8 +9,8 @@ import ResearchV3 from './platform/ResearchV3.vue'
 import PricingV6 from './platform/PricingV6.vue'
 import MonitorV6 from './platform/MonitorV6.vue'
 import DesignV3 from './platform/DesignV3.vue'
-import ProposalV3 from './platform/ProposalV3.vue'
-import { useAvailability } from './platform/pilot'
+import { useFollowState } from './platform/followState'
+import { rememberExpiry } from './platform/farmerTrial'
 import ScenarioV3 from './platform/ScenarioV3.vue'
 import FollowV3 from './platform/FollowV3.vue'
 import PlanFinder from './platform/PlanFinder.vue'
@@ -56,7 +56,7 @@ const modules: { title: string; icon: string; pages: Record<string, string>; act
     title: '展业与跟进',
     icon: 'file',
     action: 'sales',
-    pages: { follow: '建议书与交接', show: '保障讲解', receipts: '回执核验' },
+    pages: { follow: '建议书与交接', receipts: '回执核验' },
   },
 ]
 const pricingBasisKey = 'grainguard.selectionReport.v8'
@@ -64,9 +64,9 @@ const pricingBasis = ref('')
 const scope = ref<'mine' | 'team'>('mine')
 const judgment = ref<Judgment>()
 const basis = ref('')
-const paper = ref<InstanceType<typeof ProposalV3>>()
+const trial = ref<InstanceType<typeof ScenarioV3>>()
 function printProposal() {
-  if (paper.value?.verification === 'ready') window.print()
+  if (trial.value?.canPrint) window.print()
 }
 const user = ref<Employee>(),
   workspace = ref<Workspace>()
@@ -78,17 +78,19 @@ const policyCategory = ref('all'),
   policyCountry = ref('all')
 const active = computed(() => modules.find((m) => Object.hasOwn(m.pages, page.value)) || modules[0])
 const current = computed(() => workspace.value?.proposals.find((p) => keyOf(p) === selected.value))
-const { needsQuote } = useAvailability(() => workspace.value)
-const archived = computed(() => {
+const follow = ref<InstanceType<typeof FollowV3>>()
+const followKey = computed(() => {
   const p = current.value
-  return (
-    !!p &&
-    (needsQuote(p) ||
-      workspace.value?.proposals.some(
-        (other) => other.proposal_id === p.proposal_id && other.version > p.version,
-      ))
-  )
+  return p && JSON.stringify([
+    user.value?.id, workspace.value?.project_id, p.actor_id, keyOf(p), p.quote.quote_id, p.quote.official_quote_id,
+  ])
 })
+const followWrites = ref(new Map<string, { saving: boolean; error?: string }>())
+const currentWrite = computed(() => followWrites.value.get(followKey.value ?? ''))
+// 仅供当前窗口退出讲解时恢复，客户引用不写入浏览器存储。
+let returnToFollow: { key: string; customer: string; scroll: number } | undefined
+const followState = useFollowState(() => workspace.value)
+const presenting = computed(() => current.value && followState(current.value))
 const canSell = computed(() => !!user.value?.actions.includes('sales'))
 const canResearch = computed(() => !!user.value?.actions.includes('research'))
 const monitor = ref<InstanceType<typeof MonitorV6>>()
@@ -150,6 +152,7 @@ function rememberScenario(input: ScenarioInput) {
   sessionStorage.setItem(scenarioKey, JSON.stringify(scenarios.value))
 }
 function clearSelections() {
+  returnToFollow = undefined
   clearDraft()
   sessionStorage.removeItem(filtersKey)
   basis.value = marketTicker.value = regionCode.value = policyId.value = ''
@@ -203,6 +206,7 @@ let expiryTimer = 0
 let navigation = 0
 function navigate(id: string, basisId = '') {
   navigation++
+  if (id === 'show') id = 'follow'
   if (!visibleModules.value.some((m) => Object.hasOwn(m.pages, id))) id = 'home'
   if (id !== 'agri-risk') policyId.value = ''
   if (id === 'pricing') {
@@ -213,7 +217,7 @@ function navigate(id: string, basisId = '') {
   if (id === 'reports') reportId.value = sessionStorage.getItem(reportKey) || ''
   page.value = id
   if (location.hash !== '#' + id) {
-    if (!location.hash) history.replaceState(null, '', '#' + id)
+    if (!location.hash || location.hash === '#show') history.replaceState(null, '', '#' + id)
     else history.pushState(null, '', '#' + id)
   }
   window.scrollTo(0, 0)
@@ -269,6 +273,31 @@ function saved(p: Proposal) {
   clearDraft()
   update(p)
   open(p)
+}
+// 跟进页可以在提交期间卸载。写入结果仅归属发起时的会话、经办人和原版本。
+async function commitFollow(request: () => Promise<[Proposal, Handoff?]>) {
+  const p = current.value
+  const key = followKey.value
+  const project = workspace.value?.project_id
+  const g = generation
+  if (!key || !p || !project || !canSell.value || currentWrite.value?.saving) return
+  const sameSession = () =>
+    g === generation && user.value?.id === p.actor_id && user.value.project_ids[0] === project
+  if (!sameSession()) return
+  followWrites.value.set(key, { saving: true })
+  try {
+    const [saved, handoff] = await request()
+    if (!sameSession()) return
+    // 范围切换或重新加载后，旧响应不能覆盖新快照中的目录、版本和回执。
+    if (workspace.value?.project_id === project && workspace.value.proposals.includes(p))
+      update(saved, handoff)
+    else await refresh()
+    if (sameSession()) followWrites.value.delete(key)
+  } catch (e) {
+    if (!sameSession()) return
+    await refresh()
+    if (sameSession()) followWrites.value.set(key, { saving: false, error: (e as Error).message })
+  }
 }
 function update(p: Proposal, h?: Handoff) {
   const w = workspace.value
@@ -347,7 +376,8 @@ async function enter(mode: 'password' | 'portal' | 'restore', token = '') {
       scenarios.value = JSON.parse(sessionStorage.getItem(scenarioKey) || '{}') || {}
     }
     selected.value = restore && canSell.value ? sessionStorage.getItem(selectionKey) || '' : ''
-    navigate(location.hash.slice(1) || 'home', restore ? sessionStorage.getItem(pricingBasisKey) || '' : '')
+    const route = presentation.value ? 'follow' : location.hash.slice(1) || 'home'
+    navigate(route, restore ? sessionStorage.getItem(pricingBasisKey) || '' : '')
     await refresh()
   } catch (e) {
     if (g !== generation) return
@@ -360,7 +390,9 @@ async function enter(mode: 'password' | 'portal' | 'restore', token = '') {
   }
 }
 function reset() {
+  const landing = !user.value && ['#show', '#follow'].includes(location.hash) ? 'follow' : 'home'
   generation++
+  followWrites.value.clear()
   clearTimeout(expiryTimer)
   expiry = 0
   bindSession('')
@@ -372,9 +404,9 @@ function reset() {
   username.value = password.value = ''
   reportId.value = selected.value = error.value = ''
   busy.value = restoring.value = false
-  page.value = 'home'
-  history.replaceState(null, '', '#home')
-  if (document.fullscreenElement) void document.exitFullscreen()
+  page.value = landing
+  history.replaceState(null, '', '#' + landing)
+  if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
 }
 async function logout() {
   const pending = revokeSession()
@@ -399,17 +431,43 @@ function hideCachedPage(event: PageTransitionEvent) {
 function restoreCachedPage(event: PageTransitionEvent) {
   if (event.persisted) location.reload()
 }
-function present() {
-  if (!current.value) return
-  sessionStorage.setItem(presentationKey, keyOf(current.value))
-  presentation.value = true
-  window.scrollTo(0, 0)
-  document.documentElement.requestFullscreen?.().catch(() => {})
+const customerView = ref<HTMLElement>()
+const fullscreen = ref(!!document.fullscreenElement)
+const fullscreenError = ref('')
+function syncFullscreen() {
+  fullscreen.value = !!document.fullscreenElement
+  fullscreenError.value = ''
 }
-function close() {
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await document.documentElement.requestFullscreen()
+  } catch {
+    fullscreenError.value = '暂时无法切换全屏，可在当前窗口继续讲解。'
+  }
+}
+async function present(customer: string) {
+  if (!current.value || !followKey.value || !canSell.value || page.value !== 'follow') return
+  returnToFollow = { key: followKey.value, customer, scroll: window.scrollY }
+  sessionStorage.setItem(presentationKey, keyOf(current.value))
+  syncFullscreen()
+  presentation.value = true
+  await nextTick()
+  customerView.value?.focus({ preventScroll: true })
+  window.scrollTo(0, 0)
+}
+async function close() {
+  if (document.fullscreenElement) await document.exitFullscreen().catch(() => {})
+  const previous = returnToFollow
+  returnToFollow = undefined
   sessionStorage.removeItem(presentationKey)
   presentation.value = false
-  if (document.fullscreenElement) void document.exitFullscreen()
+  if (!canSell.value) return
+  if (location.hash !== '#follow') history.replaceState(null, '', '#follow')
+  await nextTick()
+  const same = previous?.key === followKey.value ? previous : undefined
+  if (same) window.scrollTo(0, same.scroll)
+  follow.value?.resume(same?.customer)
 }
 function readHash() {
   if (!user.value || presentation.value) return
@@ -419,6 +477,7 @@ onMounted(() => {
   document.title = '穗安 · 玉米价格险'
   window.addEventListener('hashchange', readHash)
   window.addEventListener('session-ended', expire)
+  document.addEventListener('fullscreenchange', syncFullscreen)
   document.addEventListener('visibilitychange', checkExpiry)
   window.addEventListener('pagehide', hideCachedPage)
   window.addEventListener('pageshow', restoreCachedPage)
@@ -430,6 +489,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('hashchange', readHash)
   clearTimeout(expiryTimer)
   window.removeEventListener('session-ended', expire)
+  document.removeEventListener('fullscreenchange', syncFullscreen)
   document.removeEventListener('visibilitychange', checkExpiry)
   window.removeEventListener('pagehide', hideCachedPage)
   window.removeEventListener('pageshow', restoreCachedPage)
@@ -439,26 +499,31 @@ onBeforeUnmount(() => {
 <template>
   <div class="gg v3">
     <main v-if="restoring" class="v-empty">正在恢复会话…</main>
-    <main v-else-if="presentation" class="v-present">
+    <main v-else-if="presentation" ref="customerView" class="v-present" aria-label="客户讲解" tabindex="-1">
       <header class="v-row">
         <div class="v-logo">
           <Icon name="grain" />
-          穗安 · 玉米价格险
+          <span>穗安<span class="v-product-name"> · 玉米价格险</span></span>
         </div>
         <div class="v-actions">
-          <button class="v-btn" :disabled="paper?.verification !== 'ready'" @click="printProposal">
-            打印建议书</button
-          ><button class="v-btn" @click="close">退出讲解</button>
+          <button class="v-btn" :disabled="!trial?.canPrint" @click="printProposal">打印原建议书</button>
+          <button v-if="trial" class="v-btn" @click="toggleFullscreen">
+            {{ fullscreen ? '退出全屏' : '全屏' }}
+          </button>
+          <button class="v-btn" @click="close">退出讲解</button>
         </div>
+        <small v-if="fullscreenError && trial" role="status">{{ fullscreenError }}</small>
       </header>
-      <div v-if="user && canSell && current && keyOf(current) === presentingKey()" class="v-split">
-        <ProposalV3 ref="paper" :proposal="current" :archived="archived" show />
+      <div v-if="user && canSell && current && keyOf(current) === presentingKey()" class="v-customer">
         <ScenarioV3
           :key="keyOf(current)"
+          ref="trial"
           :proposal="current"
+          :archived="!presenting?.latest || presenting.needsQuote"
+          :quote-changed="presenting?.changed"
           :initial="scenarios[keyOf(current)]"
+          @quote-expired="(p, data) => p === current && rememberExpiry(p, data)"
           @change-scenario="rememberScenario"
-          show
         />
       </div>
       <p v-else>本次建议书不可用，请退出讲解后重新选择。</p>
@@ -646,28 +711,13 @@ onBeforeUnmount(() => {
             @open="(p) => open(p, page)"
             @create="design()"
           >
-            <section v-if="!current" class="v-card">
-              <h2>请选择本次要查看的建议书</h2>
-              <p>核对建议书编号与版本后再开始讲解或办理交接。</p>
-            </section>
-            <template v-else-if="page === 'show'">
-              <div class="v-row">
-                <p>调节假设均价不会改版。变更保障量需重新询价并保存新版本。</p>
-                <button class="v-btn primary" @click="present">全屏讲解</button>
-              </div>
-              <div class="v-split">
-                <ProposalV3 :proposal="current" :archived="archived" show />
-                <ScenarioV3
-                  :key="keyOf(current)"
-                  :proposal="current"
-                  :initial="scenarios[keyOf(current)]"
-                  @change-scenario="rememberScenario"
-                />
-              </div>
-            </template>
             <FollowV3
-              v-else
-              :key="keyOf(current)"
+              v-if="current"
+              ref="follow"
+              :key="followKey"
+              :commit="commitFollow"
+              :saving="currentWrite?.saving"
+              :save-error="currentWrite?.error"
               :workspace="workspace"
               :proposal="current"
               :actions="user.actions"

@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { useAvailability } from './pilot'
-import { computed, ref, watch } from 'vue'
-import { keyOf, status, time, type Proposal, type Workspace } from './v3'
+import { computed, nextTick, ref, watch } from 'vue'
+import Icon from './Icon.vue'
+import { useFollowState } from './followState'
+import { keyOf, price, status, time, type Proposal, type Workspace } from './v3'
+
 const props = defineProps<{
   workspace: Workspace
   current?: Proposal
@@ -16,197 +18,441 @@ const emit = defineEmits<{
   scope: [value: 'mine' | 'team']
 }>()
 const keyword = ref(''),
-  filter = ref('')
-const handoffs = computed(() => new Map(props.workspace.handoffs.map((h) => [keyOf(h), h])))
-const newest = computed(() => {
-  const versions = new Map<string, number>()
-  for (const p of props.workspace.proposals)
-    versions.set(p.proposal_id, Math.max(versions.get(p.proposal_id) || 0, p.version))
-  return versions
+  filter = ref(''),
+  expanded = ref(false)
+const toggle = ref<HTMLButtonElement>()
+const pageSize = props.home ? 4 : 10
+const limit = ref(pageSize)
+const follow = useFollowState(() => props.workspace)
+const rows = computed(() => props.workspace.proposals.map((p) => ({ p, ...follow(p) })))
+// 仅保留进度的流水不参与选单，同一版本的错配回执也不能作为独立记录展示。
+const progressOnly = computed(() => {
+  const versions = new Set(props.workspace.proposals.map(keyOf))
+  return props.workspace.handoffs.filter((h) => !versions.has(keyOf(h)))
 })
-const isLatest = (p: Proposal) => p.version === newest.value.get(p.proposal_id)
-const { needsQuote } = useAvailability(() => props.workspace)
-function state(p: Proposal) {
-  const h = handoffs.value.get(keyOf(p))
-  if (h) return status(h.status)
-  if (p.handoff_id) return '原单待核实'
-  if (!isLatest(p)) return '历史版本'
-  if (needsQuote(p)) return '待重新询价'
-  return p.intent ? '已记录意向' : '待讲解'
-}
-const states = computed(() => [...new Set(props.workspace.proposals.map(state))])
-const urgent = new Set(['pending', 'supplement', 'quote_changed', 'transferred', 'unverified'])
-function priority(p: Proposal) {
-  const h = handoffs.value.get(keyOf(p))
-  if (h) return urgent.has(h.status) ? 0 : 2
-  return p.handoff_id ? 0 : isLatest(p) ? 1 : 2
-}
+const hasWarnings = computed(() => props.workspace.warnings?.length || progressOnly.value.length)
+const states = computed(() => {
+  const values = new Set(rows.value.map((row) => row.state))
+  // 报价到期可能让最后一条记录移出筛选，仍须显示当前筛选条件。
+  if (filter.value) values.add(filter.value)
+  return [...values]
+})
 const normalize = (text: string) => text.toLowerCase().replace(/[\s·]+/g, '')
 const matches = computed(() => {
   const term = normalize(keyword.value)
-  return props.workspace.proposals
-    .filter((p) => {
-      if (filter.value && filter.value !== state(p)) return false
+  return rows.value
+    .filter(({ p, state, handoff: h, customerName }) => {
+      if (filter.value && filter.value !== state) return false
       if (!term) return true
-      const h = handoffs.value.get(keyOf(p))
       return [
+        customerName,
+        p.customer_ref,
         keyOf(p),
+        p.quote.region,
         p.basis_id,
         p.selection_id,
         p.product.terms_version,
         p.quote.official_quote_id,
         p.handoff_id,
-        p.customer_ref,
         p.product.product_version,
         String(p.product.guarantee_price),
         p.quote.quote_id,
-        h?.handoff_id,
         h?.draft_no,
         h?.acceptance_no,
         h?.policy_no,
-        ...(h?.receipts.map((r) => r.event_id) ?? []),
+        ...(h?.receipts?.map((r) => r.event_id) ?? []),
       ].some((s) => s && normalize(s).includes(term))
     })
-    .sort((a, b) => priority(a) - priority(b) || Date.parse(b.created_at) - Date.parse(a.created_at))
+    .sort(({ p: a, priority: left }, { p: b, priority: right }) =>
+      left - right || (a.proposal_id === b.proposal_id
+        ? b.version - a.version
+        : Date.parse(b.recorded_at ?? b.created_at) - Date.parse(a.recorded_at ?? a.created_at)))
 })
 const versions = computed(() =>
   props.workspace.proposals
     .filter((p) => p.proposal_id === props.current?.proposal_id)
     .sort((a, b) => b.version - a.version),
 )
+const selected = computed(() => versions.value.find((p) => p.version === props.current?.version))
 const active = computed(() => !!filter.value || !!keyword.value.trim())
-const selectedMatch = computed(() => {
-  const key = props.current && keyOf(props.current)
-  return matches.value.some((p) => keyOf(p) === key) ? key : ''
-})
-const expanded = ref(false)
-const limit = ref(4)
+const showList = computed(() => props.home || !selected.value || expanded.value || active.value)
 watch(
   () => props.scope,
   () => {
     keyword.value = filter.value = ''
-    limit.value = 4
+    expanded.value = false
+    limit.value = pageSize
   },
 )
-watch([keyword, filter], () => (limit.value = 4))
-function select(p: Proposal) {
+watch([keyword, filter], () => (limit.value = pageSize))
+async function select(p: Proposal) {
+  const fromList = showList.value
   expanded.value = false
   keyword.value = filter.value = ''
   emit('open', p)
+  if (fromList && !props.home) {
+    await nextTick()
+    toggle.value?.focus({ preventScroll: true })
+  }
 }
-function change(event: Event) {
-  const p = matches.value.find((p) => keyOf(p) === (event.target as HTMLSelectElement).value)
+function changeVersion(event: Event) {
+  const p = versions.value.find((p) => keyOf(p) === (event.target as HTMLSelectElement).value)
   if (p) select(p)
 }
 </script>
 <template>
-  <section class="v-card finder" :class="{ compact: !home }">
-    <div class="v-row">
+  <section
+    class="v-card finder"
+    :class="{ compact: !home }"
+    :data-current="selected && !showList ? keyOf(selected) : undefined"
+  >
+    <div class="v-row finder-toolbar">
       <h2>{{ home ? '跟进待办' : '建议书台账' }}</h2>
       <div v-if="actions?.includes('team')" class="v-actions v-versions" role="group" aria-label="跟进范围">
         <button :aria-pressed="scope !== 'team'" @click="emit('scope', 'mine')">我的</button>
         <button :aria-pressed="scope === 'team'" @click="emit('scope', 'team')">团队</button>
       </div>
+      <button v-if="home" class="v-link" @click="emit('all')">全部方案 →</button>
+      <div v-if="rows.length" class="finder-search">
+        <div>
+          <Icon name="search" :size="17" />
+          <input
+            v-model="keyword"
+            type="search"
+            aria-label="按客户名称、客户引用、建议书编号、流水、受理号或保单号查找"
+            placeholder="客户、建议书或业务编号"
+            title="可搜索客户名称、客户引用、建议书编号、流水、受理号或保单号"
+          />
+        </div>
+        <select v-model="filter" aria-label="筛选跟进状态">
+          <option value="">全部状态</option>
+          <option v-for="s in states" :key="s">{{ s }}</option>
+        </select>
+      </div>
+      <select
+        v-if="selected && !showList && versions.length > 1"
+        class="finder-version"
+        aria-label="切换版本"
+        :value="keyOf(selected)"
+        @change="changeVersion"
+      >
+        <option v-for="p in versions" :key="keyOf(p)" :value="keyOf(p)">
+          V{{ p.version }} · {{ follow(p).latest ? '最新' : '历史' }}
+        </option>
+      </select>
       <button
-        v-if="!home && current && !active"
-        class="v-link"
+        v-if="!home && selected && !active"
+        ref="toggle"
+        class="v-link finder-toggle"
         :aria-expanded="expanded"
         @click="expanded = !expanded"
       >
         {{ expanded ? '收起列表' : '展开列表' }}
+        <Icon name="down" :size="16" />
       </button>
-      <button v-if="home" class="v-link" @click="emit('all')">全部方案 →</button>
-    </div>
-    <div v-if="workspace.proposals.length" class="v-search">
-      <input
-        v-model="keyword"
-        type="search"
-        aria-label="按编号查找"
-        placeholder="建议书版本、流水、受理号或保单号"
-      />
-      <select v-model="filter" aria-label="筛选跟进状态">
-        <option value="">全部状态</option>
-        <option v-for="s in states" :key="s">{{ s }}</option>
-      </select>
-      <label v-if="!home">
-        建议书版本
-        <select aria-label="建议书版本" :value="selectedMatch" :disabled="!matches.length" @change="change">
-          <option value="" disabled>
-            {{ matches.length ? '请选择建议书编号与版本' : '没有匹配的建议书' }}
-          </option>
-          <option v-for="p in matches" :key="keyOf(p)" :value="keyOf(p)">
-            {{ keyOf(p) }} · 保障价 {{ p.product.guarantee_price }} · {{ p.quote.insured_tons }} 吨 ·
-            {{ state(p) }}{{ isLatest(p) ? ' · 最新' : '' }}
-          </option>
-        </select>
-      </label>
-      <button v-if="!home" class="v-link" @click="emit('create')">＋ 新建方案</button>
-    </div>
-    <div v-if="!home && current && !active" class="v-actions v-versions">
-      <small>同一建议书</small>
       <button
-        v-for="p in versions"
-        :key="keyOf(p)"
-        :aria-pressed="keyOf(current) === keyOf(p)"
-        @click="select(p)"
+        v-if="actions?.includes('sales') && (!home || !rows.length)"
+        class="v-btn"
+        @click="emit('create')"
       >
-        V{{ p.version }} · {{ p.quote.insured_tons }} 吨 · {{ isLatest(p) ? '最新' : '历史版本' }}
+        <Icon name="plus" :size="16" />新建方案
       </button>
     </div>
-    <div v-if="!workspace.proposals.length" class="v-row">
-      <p>暂无建议书</p>
-      <button v-if="actions?.includes('sales')" class="v-link" @click="emit('create')">＋ 新建方案</button>
-    </div>
-    <template v-else-if="home || active || !current || expanded">
-      <div v-if="active" class="v-row">
-        <small role="status">
-          {{
-            matches.length
-              ? '找到 ' + matches.length + ' 个版本，点击打开'
-              : '未找到匹配版本，请调整编号或状态。'
-          }}
-        </small>
-        <button class="v-link" @click="keyword = filter = ''">清空筛选</button>
+    <aside v-if="hasWarnings" class="v-warn finder-warning" role="alert">
+      <b>部分记录需在保司原渠道核实，请勿重复提交。</b>
+      <div v-for="warning in workspace.warnings" :key="warning">{{ warning }}</div>
+      <div v-for="h in progressOnly" :key="h.handoff_id">
+        {{ keyOf(h) }} · 原流水 {{ h.handoff_id }} ·
+        {{ h.status === 'settled' && h.evidence?.verified === false ? '回执待核实' : status(h.status) }}（只读）
       </div>
-      <button
-        v-if="home && current && selectedMatch && !active"
-        class="v-line v-resume"
-        @click="select(current)"
-      >
-        继续上次 · {{ current.quote.region }} · V{{ current.version }}
-        <b>{{ current.quote.insured_tons }} 吨 →</b>
-      </button>
-      <button v-for="p in matches.slice(0, limit)" :key="keyOf(p)" class="v-line" @click="select(p)">
-        <span>
-          <b :title="p.proposal_id"
-            >{{ p.quote.region }} · {{ home ? p.proposal_id.slice(-6) : p.proposal_id }}</b
+    </aside>
+    <p v-if="!rows.length && !hasWarnings">暂无建议书</p>
+    <template v-if="rows.length && showList">
+      <div v-if="active || !home" class="v-row">
+        <small role="status">
+          <template v-if="!matches.length">未找到匹配版本，请调整客户、编号或状态。</template>
+          <template v-else>共 {{ matches.length }} 个版本，请核对客户和版本后打开。</template>
+        </small>
+        <button v-if="active" class="v-link" @click="keyword = filter = ''">清空筛选</button>
+      </div>
+      <template v-if="home">
+        <button v-if="selected && !active" class="v-line v-resume" @click="select(selected)">
+          继续上次 · {{ selected.quote.region }} · V{{ selected.version }}
+          <b>{{ selected.quote.insured_tons }} 吨 →</b>
+        </button>
+        <button
+          v-for="{ p, state, latest, tone, customerName } in matches.slice(0, limit)"
+          :key="keyOf(p)"
+          class="v-line"
+          @click="select(p)"
+        >
+          <span>
+            <b :title="p.proposal_id">
+              {{ p.customer_ref ? customerName : p.quote.region }} · {{ p.proposal_id.slice(-6) }}
+            </b>
+            · V{{ p.version }} {{ latest ? '最新' : '历史版本' }}
+            <small>
+              {{ p.customer_ref ? p.quote.region + ' · ' : '' }}保障价 {{ p.product.guarantee_price }} ·
+              {{ p.quote.insured_tons }} 吨 · {{ time(p.created_at) }}
+            </small>
+            <small v-if="p.handoff_id">流水 {{ p.handoff_id }}</small>
+          </span>
+          <span class="v-tag" :class="tone">{{ state }}</span>
+        </button>
+      </template>
+      <table v-else-if="matches.length" aria-label="建议书列表">
+        <thead>
+          <tr>
+            <th scope="col">客户</th>
+            <th scope="col">保障方案</th>
+            <th scope="col">跟进状态</th>
+            <th scope="col">建议书编号与版本</th>
+            <th scope="col">创建时间</th>
+            <th scope="col">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="{ p, state, customerName, tone, latest } in matches.slice(0, limit)"
+            :key="keyOf(p)"
+            :aria-current="p === selected ? 'true' : undefined"
           >
-          · V{{ p.version }} {{ isLatest(p) ? '最新' : '历史版本' }}
-          <small>
-            保障价 {{ p.product.guarantee_price }} · {{ p.quote.insured_tons }} 吨 · {{ time(p.created_at) }}
-          </small>
-          <small v-if="p.handoff_id">流水 {{ p.handoff_id }}</small>
-        </span>
-        <span class="v-tag" :class="{ urgent: priority(p) === 0 }">{{ state(p) }}</span>
-      </button>
+            <td>
+              <b>{{ customerName }}</b>
+              <small v-if="p.customer_ref && customerName !== p.customer_ref">{{ p.customer_ref }}</small>
+            </td>
+            <td>
+              {{ p.quote.region }}
+              <small>{{ price(p.product.guarantee_price) }} 元/吨 · {{ price(p.quote.insured_tons) }} 吨</small>
+            </td>
+            <td><span class="v-tag" :class="tone">{{ state }}</span></td>
+            <td>
+              V{{ p.version }} · {{ latest ? '最新' : '历史版本' }}
+              <b v-if="p === selected" class="finder-selected">当前</b>
+              <small>{{ p.proposal_id }}</small>
+              <small v-if="p.handoff_id">流水 {{ p.handoff_id }}</small>
+            </td>
+            <td><time :datetime="p.created_at">{{ time(p.created_at) }}</time></td>
+            <td>
+              <button class="v-link" :aria-label="'打开 ' + keyOf(p)" @click="select(p)">
+                打开
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
       <button v-if="matches.length > limit" class="v-link" @click="limit += 10">
         显示更多（共 {{ matches.length }} 个版本）
       </button>
     </template>
   </section>
-  <slot v-if="!active || selectedMatch" />
+  <div v-if="selected && !home" v-show="!showList" class="finder-detail">
+    <slot />
+  </div>
 </template>
 <style scoped>
+.finder {
+  container-type: inline-size;
+}
+.finder-detail {
+  display: contents;
+}
+.finder-warning {
+  max-height: 10rem;
+  overflow: auto;
+  font-size: 13px;
+}
 .finder .urgent {
   background: #fff2d8;
   color: #814411;
 }
+.finder .neutral {
+  background: #eef2f8;
+  color: #43546d;
+}
 .finder .v-line {
   overflow-wrap: anywhere;
 }
+.finder .v-versions {
+  gap: 4px;
+}
 .finder .v-versions [aria-pressed='true'] {
-  background: var(--v-soft, #edf4ff);
-  color: var(--v-primary, #2456a6);
+  background: var(--v-soft);
+  color: var(--v-primary);
+}
+.finder-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 158px;
+  gap: 10px;
+  width: 100%;
+}
+.finder-search div {
+  position: relative;
+}
+.finder-search svg {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.finder-search input {
+  padding-left: 34px;
+  text-overflow: ellipsis;
+}
+.finder.compact .finder-search {
+  flex: 1 1 380px;
+}
+.finder-toolbar .v-btn,
+.finder-toolbar .finder-toggle,
+.finder-toolbar input,
+.finder-toolbar select {
+  height: 38px;
+  min-height: 38px;
+  padding-block: 6px;
+}
+.finder-toolbar .v-btn {
+  padding-inline: 12px;
+}
+.finder-toolbar .v-btn:hover {
+  background: var(--v-soft);
+  border-color: var(--v-primary);
+  color: var(--v-primary);
+}
+.finder-toolbar .finder-version {
+  width: 116px;
+}
+.finder-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.finder-toggle[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.finder table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  text-align: left;
+  color: var(--ink);
+}
+.finder th,
+.finder td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.finder th {
+  background: #f3f6fa;
+  color: var(--muted);
+  font-weight: 550;
+  font-size: 13px;
+}
+.finder th:nth-child(4) {
+  width: 25%;
+}
+.finder th:nth-child(5) {
+  width: 13%;
+}
+.finder th:last-child {
+  width: 70px;
+}
+.finder tr[aria-current] {
+  background: var(--v-soft);
+}
+.finder-selected {
+  font-size: 12px;
+  color: var(--v-primary);
+  margin-left: 5px;
+}
+.finder tbody tr:hover {
+  background: #f6f9ff;
+}
+.finder td small {
+  display: block;
+  margin-top: 2px;
+}
+.finder td .v-tag {
+  display: inline-block;
+  white-space: normal;
+}
+.finder td button {
+  min-height: 36px;
+  width: 100%;
+}
+@container (max-width: 920px) {
+  .finder.compact .finder-search {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+@container (max-width: 760px) {
+  .finder thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .finder tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 10px;
+    gap: 6px;
+    border-top: 1px solid var(--line);
+  }
+  .finder td {
+    border: 0;
+    padding: 0;
+  }
+  .finder td:nth-child(3) {
+    grid-area: 1 / 2;
+    text-align: right;
+  }
+  .finder td:nth-child(2),
+  .finder td:nth-child(4) {
+    grid-column: 1 / -1;
+  }
+  .finder td small {
+    display: inline;
+    margin-left: 5px;
+  }
+  .finder td time {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .finder td button {
+    min-width: 54px;
+  }
+}
+@container (max-width: 580px) {
+  .compact .finder-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 116px;
+    gap: 8px;
+  }
+  .compact .finder-search {
+    display: contents;
+  }
+  .compact .finder-search div,
+  .compact .finder-search:not(:has(+ .finder-version)) select {
+    grid-column: 1 / -1;
+  }
+  .compact .finder-version {
+    width: 100%;
+  }
+  .compact .v-versions,
+  .compact .v-btn {
+    grid-column: 2;
+    justify-self: end;
+  }
+}
+@container (max-width: 480px) {
+  .finder-search {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 @media print {
   .finder {

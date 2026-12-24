@@ -6,6 +6,7 @@ import {
   keyOf,
   price,
   expired,
+  quoteDeadline,
   time,
   requestId,
   type Basis,
@@ -90,7 +91,7 @@ const busy = ref('')
 const preview = ref<Comparison>()
 const clock = useExpiry(() => [
   ...selections.value.map((s) => s.expires_at),
-  ...Object.values(d.quotes).map((q) => q.expires_at),
+  ...Object.values(d.quotes).map(quoteDeadline),
 ])
 const activeSelections = computed(() =>
   selections.value.filter(

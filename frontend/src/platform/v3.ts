@@ -172,6 +172,7 @@ export type Quote = Selected & {
   source_id: string | null
   issued_at: string | null
   expires_at: string | null
+  valid_until?: string | null
   expired: boolean
 }
 export type Report = {
@@ -196,6 +197,8 @@ export type Proposal = {
   actor_id: string
   basis_id: string
   basis: Basis
+  archived?: boolean
+  catalog_match?: boolean
   available: boolean
   selection_id: string | null
   selection: Selection | null
@@ -206,11 +209,13 @@ export type Proposal = {
   reason?: string
   proposal_id: string
   version: number
+  latest_version?: number
   quote: Quote
   product: Product
   report_id?: string | null
   report?: Report | null
   created_at: string
+  recorded_at?: string | null
   customer_ref: string | null
   intent: boolean
   handoff_id: string | null
@@ -236,6 +241,7 @@ export type ComparisonRow = {
   source_id: string | null
   issued_at: string | null
   expires_at: string | null
+  valid_until?: string | null
   expired?: boolean
 }
 export type Preference = 'compare' | 'economy' | 'protection'
@@ -389,10 +395,12 @@ export const price = (n?: number | null) =>
   n == null || !Number.isFinite(n) ? '—' : n.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
 export const time = (t?: string | null) =>
   t ? new Date(t).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—'
-export const expired = (q: Quote, now = Date.now()) =>
+// 业务时间用于展示，实际倒计时优先采用保司返回的有效期限。
+export const quoteDeadline = (q: Pick<Quote, 'valid_until' | 'expires_at'>) => q.valid_until ?? q.expires_at
+export const expired = (q: Quote | ComparisonRow, now = Date.now()) =>
   q.expired ||
   q.status === 'expired' ||
-  (q.status === 'quoted' && !(q.expires_at && Date.parse(q.expires_at) > now))
+  (q.status === 'quoted' && !(Date.parse(quoteDeadline(q) ?? '') > now))
 export const quoteLabel = (q: Quote) =>
   expired(q) ? '报价已过期' : q.status === 'trial' ? '仅试算' : q.status === 'quoted' ? '有效报价' : '待询价'
 const names: Record<string, string> = {

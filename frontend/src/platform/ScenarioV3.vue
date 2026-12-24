@@ -2,8 +2,11 @@
 import { computed, ref, watch } from 'vue'
 import { post, price, v3, type CompareInput, type Product, type Comparison, type Proposal } from './v3'
 import { matchesAdvice, type ScenarioInput } from './designDraft'
-import { validPrice, compatibleRows, snapshotIssue } from './pilot'
+import { validPrice, compatibleRows } from './pilot'
+import { trialIssue, trialPresets } from './farmerTrial'
+import FarmerTrial from './FarmerTrial.vue'
 import PlanComparison from './PlanComparison.vue'
+import ProposalV3 from './ProposalV3.vue'
 
 const props = defineProps<{
   proposal?: Proposal
@@ -11,22 +14,27 @@ const props = defineProps<{
   product?: Product
   tons?: number
   initial?: ScenarioInput
-  show?: boolean
+  archived?: boolean
+  quoteChanged?: boolean
   locked?: boolean
 }>()
 const emit = defineEmits<{
   'change-scenario': [value: ScenarioInput]
+  'quote-expired': [proposal: Proposal, result: Comparison]
   compared: [data?: Comparison]
   'comparison-error': [message: string]
 }>()
-const issue = computed(() => (props.proposal ? snapshotIssue(props.proposal) : ''))
+const issue = computed(() => (props.proposal ? trialIssue(props.proposal) : ''))
+const paper = ref<InstanceType<typeof ProposalV3>>()
+const canPrint = computed(() => !issue.value && paper.value?.verification === 'ready')
+defineExpose({ canPrint })
 const original = computed(() => props.proposal?.comparison)
 const product = computed(() => props.proposal?.product || props.product)
+const presets = computed(() => props.proposal ? trialPresets(props.proposal.product) : [])
 const tons = computed(() => props.proposal?.quote.insured_tons ?? props.tons ?? 0)
-const source = original.value
 const scenario = ref<ScenarioInput>({
-  average: props.initial?.average ?? source?.settlement_price ?? props.input?.settlement_price ?? 0,
-  local: props.initial?.local ?? source?.local_price ?? props.input?.local_price ?? 0,
+  average: props.initial?.average ?? original.value?.settlement_price ?? props.input?.settlement_price ?? 0,
+  local: props.initial?.local ?? original.value?.local_price ?? props.input?.local_price ?? 0,
   historyMode: !!props.proposal && !!props.initial?.historyMode,
 })
 const result = ref<Comparison>()
@@ -53,12 +61,16 @@ const anchors = computed(() => [
 ])
 const unchanged = computed(
   () =>
-    source &&
+    !!original.value &&
     !scenario.value.historyMode &&
-    source.local_price === scenario.value.local &&
-    source.settlement_price === scenario.value.average,
+    original.value.local_price === scenario.value.local &&
+    original.value.settlement_price === scenario.value.average,
 )
+function select(average: number) {
+  scenario.value = { ...scenario.value, average, historyMode: false }
+}
 function restore() {
+  const source = original.value
   if (source)
     scenario.value = { average: source.settlement_price, local: source.local_price, historyMode: false }
 }
@@ -82,11 +94,14 @@ watch(
       result.value = original.value
       return
     }
-    if (
-      !validPrice(scenario.value.local) ||
-      (!scenario.value.historyMode && !validPrice(scenario.value.average))
-    ) {
-      error.value = '价格须在 0 至 100,000 元/吨之间，最多两位小数。'
+    if (!validPrice(scenario.value.local)) {
+      error.value = props.proposal
+        ? '粮站价请填 0 到 50 元/斤，换算成每吨价格要能精确到分。'
+        : '价格须在 0 至 100,000 元/吨之间，最多两位小数。'
+      return
+    }
+    if (!scenario.value.historyMode && !validPrice(scenario.value.average)) {
+      error.value = '合同均价请填 0 到 100,000 元/吨，最多两位小数。'
       return
     }
     if (!body) return
@@ -108,18 +123,15 @@ watch(
             : await post<Comparison>('/compare', body)
         if (!current) return
         if (
-          !compatibleRows(data, product.value) ||
+          (p ? trialIssue(p, data, history) : !compatibleRows(data, product.value)) ||
           ('rows' in body && !matchesAdvice(body, data)) ||
-          (history &&
-            (!data.fixings ||
-              data.fixings.length !== 5 ||
-              data.fixings.some((f, i) => f.date !== product.value?.fixing_dates[i]))) ||
           !Number.isFinite(data.settlement_price) ||
           data.local_price !== body.local_price ||
           (!history && data.settlement_price !== body.settlement_price)
         )
           throw new Error('情景返回与当前输入不一致，请重试。')
         result.value = data
+        if (p && data.rows.some((r) => r.expired)) emit('quote-expired', p, data)
         emit('compared', data)
       } catch (e) {
         if (current) error.value = comparisonError(history, e)
@@ -135,28 +147,41 @@ watch(
 function comparisonError(history: boolean, e: unknown) {
   if (!props.proposal) return (e as Error).message
   return history
-    ? '本期合同采价暂不可回放，请稍后重试或返回假设情景。'
-    : '无法读取本版试算，请重试或还原原情景。'
+    ? '暂时查不到完整的五天采价记录，请稍后重试或返回假设情景。'
+    : '暂时无法试算，请重试或还原建议书试算。'
 }
 </script>
 <template>
   <section v-if="issue" class="v-card" role="alert">{{ issue }}</section>
-  <section v-else class="v-card plan-scenario" :class="{ customer: proposal }" aria-label="保障比较">
+  <template v-else-if="proposal">
+    <ProposalV3 ref="paper" :proposal="proposal" :archived="archived" :quote-changed="quoteChanged" show />
+    <FarmerTrial
+      :proposal="proposal"
+      :archived="archived"
+      :quote-changed="quoteChanged"
+      :average="scenario.average"
+      :local="scenario.local"
+      :history-mode="scenario.historyMode"
+      :result="result"
+      :selected="selected"
+      :error="error"
+      :presets="presets"
+      :unchanged="unchanged"
+      @select="select"
+      @local="scenario.local = $event"
+      @history="scenario.historyMode = true"
+      @restore="restore"
+      @retry="retry++"
+    />
+  </template>
+  <section v-else class="v-card plan-scenario" aria-label="保障比较">
     <div class="v-row">
-      <h2>{{ proposal ? '赔付情景' : '保障方案比较' }}</h2>
-      <div v-if="proposal" class="v-toggle">
-        <button type="button" :aria-pressed="!scenario.historyMode" @click="scenario.historyMode = false">
-          假设情景
-        </button>
-        <button type="button" :aria-pressed="scenario.historyMode" @click="scenario.historyMode = true">
-          历史回放
-        </button>
-      </div>
-      <small v-else>以相同收购价和合同均价比较</small>
+      <h2>保障方案比较</h2>
+      <small>以相同收购价和合同均价比较</small>
     </div>
     <fieldset :disabled="locked">
       <div class="v-fields">
-        <label v-if="!scenario.historyMode">
+        <label>
           假设合同五日均价（元/吨）
           <input
             aria-label="假设合同五日均价（元/吨）"
@@ -167,12 +192,8 @@ function comparisonError(history: boolean, e: unknown) {
             step="0.01"
           />
         </label>
-        <div v-else class="replay-mean">
-          <small>五日历史结算均价（元/吨）</small>
-          <strong>{{ price(result?.settlement_price) }}</strong>
-        </div>
         <label>
-          {{ scenario.historyMode ? '假设当地收购价' : '当地收购价' }}（元/吨）
+          当地收购价（元/吨）
           <input
             aria-label="当地收购价（元/吨）"
             v-model.number="scenario.local"
@@ -183,7 +204,7 @@ function comparisonError(history: boolean, e: unknown) {
           />
         </label>
       </div>
-      <template v-if="!scenario.historyMode && product">
+      <template v-if="product">
         <div class="price-scale">
           <input
             type="range"
@@ -201,12 +222,6 @@ function comparisonError(history: boolean, e: unknown) {
           </div>
         </div>
       </template>
-      <div v-if="scenario.historyMode && result?.fixings" class="v-fix">
-        <span v-for="f in result.fixings" :key="f.date">
-          {{ f.date }}
-          <b>{{ price(f.price) }}</b>
-        </span>
-      </div>
     </fieldset>
     <div v-if="error" class="v-warn" role="alert">
       {{ error }}
@@ -243,7 +258,7 @@ function comparisonError(history: boolean, e: unknown) {
         {{ price(product.deductible_per_ton) }}，每吨最低 0 元、最高 {{ price(cap) }} 元。赔款
         {{ price(selected.payout / tons) }} × {{ tons }} = {{ price(selected.payout) }} 元。
       </p>
-      <div class="quick-means" v-if="!scenario.historyMode && anchors.length > 1">
+      <div class="quick-means" v-if="anchors.length > 1">
         <small>切换假设均价</small>
         <button
           type="button"
@@ -256,20 +271,8 @@ function comparisonError(history: boolean, e: unknown) {
           {{ price(n) }}
         </button>
       </div>
-      <PlanComparison :data="result" :tons="tons" :internal="!proposal" />
+      <PlanComparison :data="result" :tons="tons" internal />
     </template>
-    <div class="v-row" v-if="proposal">
-      <small>
-        {{
-          scenario.historyMode
-            ? '历史采价仅供回放，收购价仍为假设。'
-            : unchanged
-              ? '建议书原情景'
-              : '临时假设，不改变原建议书。'
-        }}打印始终使用原情景。
-      </small>
-      <button class="v-link" type="button" :disabled="unchanged" @click="restore">还原原情景</button>
-    </div>
   </section>
 </template>
 <style scoped>
@@ -333,16 +336,14 @@ function comparisonError(history: boolean, e: unknown) {
   border-radius: 8px;
   flex-wrap: wrap;
 }
-.v-result div,
-.replay-mean {
+.v-result div {
   display: grid;
   gap: 4px;
 }
 .v-result small {
   color: #d0e2ff;
 }
-.v-result b,
-.replay-mean strong {
+.v-result b {
   font-size: 22px;
 }
 .v-result strong {
