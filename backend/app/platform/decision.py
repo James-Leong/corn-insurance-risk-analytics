@@ -5,7 +5,10 @@ from __future__ import annotations
 import copy
 import json
 import math
+from contextlib import closing
 from datetime import UTC, date, datetime
+
+from app.platform import store, data
 
 from fastapi import HTTPException
 
@@ -93,7 +96,56 @@ def _base() -> dict:
     }
 
 
-def _workspace(project_id: str, actor: dict) -> dict:
+def _workspace(project_id: str, actor: dict, basis_id: str | None = None) -> dict:
+    if "actions" in actor:
+        from app.platform import catalog_v8
+
+        if (
+            actor.get("project_id") != project_id
+            or "read" not in actor["actions"]
+            or project_id not in actor.get("project_ids", [])
+        ):
+            raise HTTPException(
+                403, detail={"code": "project_forbidden", "message": "无此项目访问权限"}
+            )
+        with closing(store.connect()) as conn:
+            bases = catalog_v8.bases(conn, project_id)
+        options = [
+            {
+                "basis_id": b["basis_id"],
+                **{
+                    key: b["product"][key]
+                    for key in (
+                        "name",
+                        "regions",
+                        "product_version",
+                        "as_of",
+                        "guarantee_price",
+                        "ticker",
+                    )
+                },
+            }
+            for b in bases
+        ]
+        selected = next((row for row in options if row["basis_id"] == basis_id), None)
+        if basis_id and not selected:
+            raise HTTPException(
+                409, detail={"code": "basis_changed", "message": "该档位已不可售，请刷新目录"}
+            )
+        product = selected or (options[0] if options else {})
+        return {
+            "id": project_id,
+            "projects": [
+                {"id": project_id, "name": project_id, "region": product.get("regions", [""])[0]}
+            ],
+            "product": {
+                **product,
+                "contract": product.get("ticker", "").lower(),
+                "version": product.get("product_version"),
+                "guarantee_price": product.get("guarantee_price"),
+            },
+            "basis_options": options,
+        }
     if actor.get("role") not in {"operator", "reviewer"}:
         raise HTTPException(
             403, detail={"code": "decision_forbidden", "message": "决策数据仅向获授权业务团队开放"}
@@ -115,20 +167,27 @@ def _context(workspace: dict) -> tuple[dict, dict]:
     return copy.deepcopy(project), copy.deepcopy(workspace["product"])
 
 
-def _market_manifest() -> dict:
-    from app.platform.catalog_store import records, market_history
+def _market_manifest(database_only=False) -> dict:
+    from app.platform.catalog_store import records
+    from app.platform.market_clock_v8 import market_history
 
     contracts = records("market_contracts")
     if contracts:
-        bars = [row for contract in contracts for row in market_history(contract["ticker"])]
+        histories = {c["ticker"]: market_history(c["ticker"]) for c in contracts}
+        bars = [row for history in histories.values() for row in history]
+        if not bars:
+            raise MarketCacheError("缺少合约行情")
         return {
-            "tickers": [contract["ticker"] for contract in contracts],
+            "tickers": [ticker for ticker, history in histories.items() if history],
+            "histories": histories,
             "requested_start": min(row["date"] for row in bars),
             "requested_end": max(row["date"] for row in bars),
             "created_at": bars[0].get("first_seen_at"),
             "files": {"market.parquet": {"sha256": bars[0]["source_version"]}},
             "storage": "database",
         }
+    if database_only:
+        raise MarketCacheError("行情目录未接入")
     try:
         root = get_settings().market_cache_dir
         if (root / "manifest.json").is_symlink():
@@ -145,7 +204,7 @@ def _market_manifest() -> dict:
             raise ValueError("invalid snapshot identity")
         return manifest
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        raise MarketCacheError("行情快照未接入、损坏或格式不正确；未替换为模拟行情") from exc
+        raise MarketCacheError("行情暂不可用，请核对来源版本和数据完整性") from exc
 
 
 def _number(raw) -> float | None:
@@ -160,9 +219,7 @@ def _number(raw) -> float | None:
 
 def _history(ticker: str, manifest: dict) -> list[dict]:
     if manifest.get("storage") == "database":
-        from app.platform.catalog_store import market_history
-
-        return market_history(ticker)
+        return [data.public_row(row) for row in manifest["histories"][ticker]]
     rows, _ = read_market_snapshot(
         get_settings().market_cache_dir,
         ticker,
@@ -212,23 +269,47 @@ def _source_context(manifest: dict | None, casde: dict | None, market_as_of: str
     }
 
 
-def _agri_risk(project_id="PRJ-001") -> dict:
+def _agri_risk(project_id="PRJ-001", *, scoped=False, regional=None, region="") -> dict:
     from app.platform.catalog_store import regional_context, records
 
-    observations, assessments, _ = regional_context(project_id)
-    local = [row for row in observations if row["region_code"] == "231200"] or observations
-    risks = (
-        [row for row in assessments if row["region_code"] == local[-1]["region_code"]]
-        if local
-        else []
-    )
-    if local and risks:
+    observations, assessments, _ = regional or regional_context(project_id)
+    if scoped:
+        observations = [
+            data.public_row(row) for row in observations if row.get("project_id") == project_id
+        ]
+        # The weather snapshot may have a later timestamp than the last trading day.
+        times = {
+            row["region_code"]: data._cutoff(row.get("published_at") or row["observation_date"])
+            for row in observations
+        }
+        current = {}
+        for row in assessments:
+            timestamp = times.get(row["region_code"])
+            if (
+                row.get("project_id") == project_id
+                and timestamp
+                and data._cutoff(row["as_of"]) <= timestamp < data._cutoff(row["valid_until"])
+            ):
+                key = (row["region_code"], row["hazard_type"])
+                if key not in current or data._cutoff(row["as_of"]) > data._cutoff(
+                    current[key]["as_of"]
+                ):
+                    current[key] = data.public_row(row)
+        assessments = list(current.values())
+    default_region = region.split("·")[-1]
+    local = [row for row in observations if row.get("region_name") == default_region] or [
+        row for row in observations if row["region_code"] == observations[0]["region_code"]
+    ]
+    risks = [row for row in assessments if local and row["region_code"] == local[-1]["region_code"]]
+    if local and (risks or scoped):
         return {
-            "status": "available",
-            "risk_level": max(risks, key=lambda row: row["probability"])["risk_level"],
-            "probability": max(row["probability"] for row in risks),
-            "model_id": risks[0]["model_id"],
-            "model_version": risks[0]["model_version"],
+            "status": "available" if risks else "not_ready",
+            "risk_level": max(risks, key=lambda row: row["probability"])["risk_level"]
+            if risks
+            else None,
+            "probability": max((row["probability"] for row in risks), default=None),
+            "model_id": risks[0]["model_id"] if risks else None,
+            "model_version": risks[0]["model_version"] if risks else None,
             "latest_observation": local[-1],
             "history": local[-14:],
             "regional_observations": [
@@ -239,10 +320,12 @@ def _agri_risk(project_id="PRJ-001") -> dict:
             "all_assessments": assessments,
             "missing_requirements": [],
             "sources": [
-                row for row in records("data_sources") if row["id"] in {"weather", "agri_risk"}
+                data.public_row(row)
+                for row in records("data_sources")
+                if row["id"] in {"weather", "agri_risk"}
             ],
             "notice": "综合天气、土壤及生育阶段研判，风险提示供业务复核。",
-            "soil_definition_notice": "土壤体积含水量与水分饱和度分别管理，观测土层为0—20厘米。",
+            "soil_definition_notice": "土壤体积含水量与水分饱和度分别管理，观测深度以各地区资料为准。",
         }
     return {
         "status": "not_ready",
@@ -256,15 +339,19 @@ def _agri_risk(project_id="PRJ-001") -> dict:
     }
 
 
-def _policy(project_id="PRJ-001") -> dict:
+def _policy(project_id="PRJ-001", regional=None) -> dict:
     from app.platform.catalog_store import regional_context, records
 
-    _, _, events = regional_context(project_id)
+    _, _, events = regional or regional_context(project_id)
     if events:
         return {
             "status": "available",
-            "items": events,
-            "sources": [row for row in records("data_sources") if row["id"] == "policy"],
+            "items": [
+                data.public_row(row) for row in events if row.get("project_id") == project_id
+            ],
+            "sources": [
+                data.public_row(row) for row in records("data_sources") if row["id"] == "policy"
+            ],
             "notice": "按发布时间、生效时间及适用地区核对业务影响。",
         }
     return {
@@ -341,8 +428,10 @@ def _supply_demand() -> tuple[dict, dict]:
     }, doc
 
 
-def dashboard(project_id: str, actor: dict) -> dict:
-    project, product = _context(_workspace(project_id, actor))
+def dashboard(project_id: str, actor: dict, basis_id: str | None = None) -> dict:
+    workspace = _workspace(project_id, actor, basis_id)
+    project, product = _context(workspace)
+    scoped = "actions" in actor
     market = {
         "status": "unavailable",
         "default_ticker": product["contract"],
@@ -353,7 +442,7 @@ def dashboard(project_id: str, actor: dict) -> dict:
     }
     manifest, market_as_of = None, None
     try:
-        manifest = _market_manifest()
+        manifest = _market_manifest("actions" in actor)
         histories = [(ticker, _history(ticker, manifest)) for ticker in manifest["tickers"]]
         for ticker, history in histories:
             latest = history[-1]
@@ -367,33 +456,49 @@ def dashboard(project_id: str, actor: dict) -> dict:
                     "first_date": history[0]["date"],
                     "last_date": latest["date"],
                     "is_product_contract": ticker == product["contract"],
-                    "source_version": manifest["files"]["market.parquet"]["sha256"],
+                    "source_version": latest.get("source_version")
+                    or manifest["files"]["market.parquet"]["sha256"],
                     "not_live": True,
                 }
             )
         market["cards"].sort(key=lambda item: (not item["is_product_contract"], item["ticker"]))
-        market_as_of = max(item["as_of"] for item in market["cards"])
+        primary = next((item for item in market["cards"] if item["is_product_contract"]), None)
+        market_as_of = primary["as_of"] if primary else None
+        if primary:
+            manifest["files"]["market.parquet"]["sha256"] = primary["source_version"]
+            manifest["created_at"] = primary.get("first_seen_at")
         market["status"] = "available" if product["contract"] in manifest["tickers"] else "partial"
         if market["status"] == "partial":
             market["warnings"].append("产品指定合约未接入；其他历史合约不得替代合同采价。")
-    except (MarketCacheError, ValueError, KeyError, TypeError) as exc:
+    except (MarketCacheError, ValueError, KeyError, TypeError, IndexError) as exc:
         market["cards"] = []
         market["warnings"].append(str(exc))
         manifest = None
-    market["warnings"].append(
-        "离线快照非实时行情；历史原始发布时间未核实。日变动按本合约上一条交易日结算价计算。"
-    )
+    market["warnings"].append("历史行情仅供参考。日变动按本合约上一交易日结算价计算。")
     try:
-        supply, doc = _supply_demand()
+        supply, doc = _database_supply() if scoped else _supply_demand()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         supply, doc = {"status": "unavailable", "metrics": [], "notes": [str(exc)]}, None
+    from app.platform.catalog_store import records, regional_context
+
+    regional = regional_context(project_id)
+    agri = _agri_risk(
+        project_id, scoped=scoped, regional=regional, region=project.get("region") or ""
+    )
+    policy = _policy(project_id, regional)
+    trade_available = any(
+        row.get("kind") == "trade"
+        and row.get("status") == "available"
+        and row.get("project_id", project_id) == project_id
+        for row in records("data_series")
+    )
     coverage = [
         {
             "id": "market",
             "name": "玉米具体合约行情",
             "status": market["status"],
             "source_uri": "https://uqer.datayes.com/",
-            "note": "本地校验快照，不代表实时交易行情。",
+            "note": "历史合约行情，非实时交易报价。",
         },
         {
             "id": "casde",
@@ -405,64 +510,54 @@ def dashboard(project_id: str, actor: dict) -> dict:
         {
             "id": "trade",
             "name": "海关月度贸易与国外供需",
-            "status": "not_connected",
-            "source_uri": "http://stats.customs.gov.cn/",
-            "note": "未预置完整实测；已提供标准文件接入，不与CASDE年度进口混称。",
+            "status": "available" if trade_available else "not_connected",
+            "note": "月度贸易与年度供需分列，合计与分项不重复累加。",
         },
         {
             "id": "environment",
             "name": "区域天气与土壤",
-            "status": "not_connected",
-            "source_uri": AGRI_SOURCES[0]["source_uri"],
-            "note": "仅官方原文入口；没有本项目地区观测、预报或土壤数值。",
+            "status": "available" if agri.get("latest_observation") else "not_connected",
+            "note": "分区查看天气、土壤水分与生育阶段。",
         },
         {
             "id": "agri_disaster_risk",
-            "name": "倒伏与渍涝风险预测",
-            "status": "not_ready",
-            "source_uri": AGRI_SOURCES[2]["source_uri"],
-            "note": "数据、地区映射与经验证模型尚未具备，不输出预测值。",
+            "name": "倒伏、渍涝、干旱和霜冻风险",
+            "status": agri["status"],
+            "note": "按区域观测时点核对风险评估的有效期。",
         },
         {
             "id": "policy_events",
             "name": "国内外政策事件",
-            "status": "not_connected",
-            "source_uri": POLICY_SOURCES[0]["source_uri"],
-            "note": "仅官方原文入口，非实时政策流。",
+            "status": policy["status"],
+            "note": "分别核对发布时间、生效日和适用范围。",
         },
     ]
-    agri = _agri_risk(project_id)
-    policy = _policy(project_id)
-    if agri["status"] == "available":
-        for item in coverage:
-            if item["id"] in {"trade", "environment", "agri_disaster_risk", "policy_events"}:
-                item.update(
-                    status="available",
-                    note={
-                        "trade": "月度贸易与国别供需按同一统计口径管理。",
-                        "environment": "区域日频天气、土壤水分与作物阶段。",
-                        "agri_disaster_risk": "未来七日风险研判，保留版本和有效期。",
-                        "policy_events": "按地区、发布时间与影响分类的政策资料。",
-                    }[item["id"]],
-                )
-                item.pop("source_uri", None)
     source_context = _source_context(manifest, doc, market_as_of)
-    if agri["status"] == "available":
+    if agri.get("latest_observation"):
         source_context.update(
             environment_version=agri["latest_observation"].get("release_id")
-            or agri["latest_observation"].get("seed_batch"),
-            risk_model_version=agri["assessments"][0]["model_version"],
-            risk_as_of=agri["assessments"][0]["as_of"],
+            or agri["latest_observation"].get("seed_batch")
+            or agri["latest_observation"]["id"],
+            risk_model_version=agri["model_version"],
+            risk_as_of=agri["assessments"][0]["as_of"] if agri["assessments"] else None,
             policy_version=policy["items"][0].get("release_id")
+            or policy["items"][0].get("version")
             or policy["items"][0].get("seed_batch")
             if policy["items"]
             else None,
         )
         source_context["source_status"].update(
-            environment="available", agri_disaster_risk="available", policy_events=policy["status"]
+            environment="available",
+            agri_disaster_risk=agri["status"],
+            policy_events=policy["status"],
         )
+    market["as_of"] = market_as_of
     return {
         **_base(),
+        "basis_options": workspace.get("basis_options", []),
+        "basis_id": product.get("basis_id"),
+        "valuation_as_of": product.get("as_of"),
+        "materials": _materials(market, supply, regional, project_id) if scoped else [],
         "project_id": project_id,
         "project": project,
         "product": product,
@@ -472,7 +567,7 @@ def dashboard(project_id: str, actor: dict) -> dict:
         "policy": policy,
         "coverage": coverage,
         "sources": agri["sources"] + policy["sources"]
-        if agri["status"] == "available"
+        if scoped or agri["status"] == "available"
         else copy.deepcopy(AGRI_SOURCES + POLICY_SOURCES),
         "source_context": source_context,
     }
@@ -480,8 +575,8 @@ def dashboard(project_id: str, actor: dict) -> dict:
 
 def futures(project_id: str, ticker: str | None, actor: dict) -> dict:
     _, product = _context(_workspace(project_id, actor))
-    manifest = _market_manifest()
-    selected = ticker or product["contract"]
+    manifest = _market_manifest("actions" in actor)
+    selected = (ticker or product["contract"]).lower()
     if selected not in manifest["tickers"]:
         raise HTTPException(
             404,
@@ -492,6 +587,10 @@ def futures(project_id: str, ticker: str | None, actor: dict) -> dict:
         )
     histories = {contract: _history(contract, manifest) for contract in manifest["tickers"]}
     history = histories[selected]
+    latest = history[-1]
+    if latest.get("source_version"):
+        manifest["files"]["market.parquet"]["sha256"] = latest["source_version"]
+        manifest["created_at"] = latest.get("first_seen_at")
     choices = [
         {
             "ticker": contract,
@@ -522,19 +621,21 @@ def futures(project_id: str, ticker: str | None, actor: dict) -> dict:
         "source_context": _source_context(manifest, None, history[-1]["date"]),
         "warnings": [
             "具体合约历史快照，非实时行情；不同合约不拼接，不以过期合约代替产品合约。",
-            "收盘价与结算价分别展示；首个观察日缺少前日时，日结算变化为N/A。",
-            "原始发布时间未核实，source_published_at保留为空。",
+            "收盘价与结算价分别展示。缺少前日结算价时不计算涨跌。",
+            "请以逐日记录的发布时间及首次入库时间核验可得性。",
         ],
     }
 
 
 def capabilities(project_id: str, actor: dict) -> dict:
     context = dashboard(project_id, actor)
-    if context["agri_risk"]["status"] == "available":
+    if "actions" in actor or context["agri_risk"]["status"] == "available":
         return {
             **_base(),
             "project_id": project_id,
-            "status": "available",
+            "status": "available"
+            if all(c["status"] == "available" for c in context["coverage"])
+            else "partial",
             "items": context["coverage"],
             "sources": context["agri_risk"]["sources"] + context["policy"]["sources"],
             "soil_definition_notice": context["agri_risk"]["soil_definition_notice"],
@@ -553,7 +654,7 @@ def capabilities(project_id: str, actor: dict) -> dict:
                 else "partial"
                 if "available" in {market_status, supply_status}
                 else "unavailable",
-                "scope": "已有本地数据，具体覆盖以dashboard为准",
+                "scope": "可用范围见监控首页",
             },
             {
                 "id": "environment",
@@ -648,3 +749,412 @@ def risk_assessment(payload: dict, actor: dict) -> dict:
         "soil_definition_notice": _agri_risk()["soil_definition_notice"],
         "message": "请求字段已受理，但该地区数据与经验证模型尚未接入；未执行预测或生成保单、赔款。",
     }
+
+
+def model_snapshot(conn, instrument_id: str) -> dict:
+    """Validate the configured observation without consulting any future prices."""
+    from app.platform.data import _cutoff, available_time, BAR_FIELDS
+    from app.platform.market_clock_v8 import apply_times
+
+    source = conn.execute(
+        "SELECT * FROM v8_market_sources WHERE instrument_id=?", (instrument_id,)
+    ).fetchone()
+    if source is None or source["instrument_id"] != instrument_id:
+        raise ValueError("未配置该定价标的")
+    ticker, field = source["ticker"], source["price_field"]
+    as_of = str(source["as_of"])
+    cutoff = _cutoff(source["cutoff_at"])
+    days = json.loads(source["fixing_dates"])
+    if (
+        cutoff.date().isoformat() != as_of
+        or field not in {"settlePrice", "closePrice"}
+        or not isinstance(days, list)
+        or not days
+        or not all(
+            isinstance(day, str) and date.fromisoformat(day).isoformat() == day for day in days
+        )
+        or days != sorted(set(days))
+        or days[0] <= as_of
+    ):
+        raise ValueError("定价合约、估值时间或观察日历无效")
+    rows = conn.execute(
+        "SELECT trade_date,ticker,settle_price,close_price,payload FROM market_daily_bars "
+        "WHERE ticker=? AND trade_date=?",
+        (ticker, as_of),
+    ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("估值日缺少唯一行情")
+    row = rows[0]
+    bar = apply_times(conn, [json.loads(row["payload"])])[0]
+    key = BAR_FIELDS[field]
+    if (
+        not isinstance(bar, dict)
+        or row["ticker"] != ticker
+        or bar.get("ticker") != ticker
+        or bar.get("date") != as_of
+        or bar.get("trade_date") != as_of
+        or not isinstance(bar.get("source_version"), str)
+        or not bar["source_version"].strip()
+        or row[key] is None
+        or float(row[key]) != bar.get(key)
+        or not 0 < float(row[key]) <= 1e8
+        or not 0 <= float(source["volatility"]) <= 2
+    ):
+        raise ValueError("定价行情与来源版本不一致")
+    available = available_time(bar, "platform_available")
+    if not available or available > cutoff or available.date().isoformat() != as_of:
+        raise ValueError("估值时点缺少可核验行情")
+    return {
+        "instrument_id": instrument_id,
+        "ticker": ticker.upper(),
+        "price_field": field,
+        "as_of": as_of,
+        "initial_price": float(row[key]),
+        "volatility": float(source["volatility"]),
+        "source_version": bar["source_version"],
+        "available_at": available.isoformat(),
+        "first_seen_at": bar["first_seen_at"],
+        "source_published_at": bar["source_published_at"],
+        "cutoff_at": cutoff.isoformat(),
+        "fixing_dates": days,
+    }
+
+
+def _database_supply(cutoff=None) -> tuple[dict, dict]:
+    """Only combine components from one marketing year, release and revision."""
+    with closing(store.connect()) as conn:
+        rows = conn.execute(
+            "SELECT payload FROM data_observations WHERE series_id LIKE ?", ("casde.CHN.%",)
+        ).fetchall()
+    groups = {}
+    for row in rows:
+        point = json.loads(row["payload"])
+        if point.get("period_type") != "MY" or point["source_revision"].endswith("-comparator"):
+            continue
+        if cutoff is not None:
+            available = data.available_time(point, "platform_available")
+            if not available or available > cutoff or point["date"] > cutoff.date().isoformat():
+                continue
+        key = tuple(
+            point[field]
+            for field in ("marketing_year", "source_published_at", "release_id", "source_revision")
+        )
+        groups.setdefault(key, {})[point["series_id"].split(".")[-1]] = point
+    if not groups and cutoff is not None:
+        return {"status": "unavailable", "metrics": []}, {}
+    if not groups:
+        raise ValueError("暂无同版中国玉米供需数据")
+    (year, published, release, revision), points = max(groups.items())
+    base = next(iter(points.values()))
+    components = {
+        key: points.get(key, {}).get("value")
+        for key in ("domestic_consumption", "exports_my", "ending_stocks")
+    }
+    c, x = components["domestic_consumption"], components["exports_my"]
+    total = c + x if c is not None and x is not None else None
+    metrics = []
+    for key, name in CASDE_FIELDS.items():
+        value = points.get(key, {}).get("value")
+        reason = None
+        if key in DERIVED:
+            component = {
+                "domestic_share": "domestic_consumption",
+                "export_share": "exports_my",
+                "stocks_to_use": "ending_stocks",
+            }[key]
+            value, reason = safe_ratio(components[component], total)
+        elif value is None:
+            reason = (
+                "缺少同版期末库存，结余变化不能代替库存"
+                if key == "ending_stocks"
+                else "缺少同版数据"
+            )
+        metrics.append(
+            {
+                "id": key,
+                "name": name,
+                "value": value,
+                "unit": "比例" if key in DERIVED else "吨",
+                "formula": DERIVED.get(key),
+                "components": components,
+                "components_unit": "吨",
+                "unavailable_reason": reason,
+            }
+        )
+    supply = {
+        "status": "available",
+        "source_id": "casde",
+        "source_name": "中国玉米供需",
+        "source_uri": base.get("source_uri"),
+        "release_id": release,
+        "source_revision": revision,
+        "published_at": published,
+        "source_published_at": published,
+        "first_seen_at": max(
+            (p["first_seen_at"] for p in points.values() if p.get("first_seen_at")),
+            key=data._cutoff,
+            default=None,
+        ),
+        "marketing_year": year,
+        "statistic_status": base["statistic_status"],
+        "period_type": "MY",
+        "period_start": base["date"],
+        "period_end": f"{int(year[:4]) + 1}-09-30",
+        "unit": "吨",
+        "original_unit": "吨",
+        "metrics": metrics,
+        "notes": ["年度国内消费与出口按同一发布版本比较。"],
+        "not_live": True,
+    }
+    return supply, supply
+
+
+def _materials(market, supply, regional, project_id) -> list[dict]:
+    from app.platform.research_v3 import record_hash
+
+    if not market["as_of"]:
+        return []
+    cutoff = data._cutoff(market["as_of"] + "T18:00:00+08:00")
+    materials = []
+
+    def available_at(row, fallback):
+        value = row.get("published_at") or row.get("source_published_at") or fallback
+        released = data._cutoff(value)
+        if row.get("first_seen_at"):
+            return max(released, data._cutoff(row["first_seen_at"]))
+        return released
+
+    def add(kind, row, title, at, region=""):
+        stamp = (
+            data.available_time(row, "platform_available")
+            if kind == "market"
+            else available_at(row, at)
+        )
+        if stamp is None or stamp > cutoff or (kind == "market" and row["date"] > market["as_of"]):
+            return
+        source = row.get("id") or row.get("release_id") or row["ticker"]
+        materials.append(
+            {
+                "id": f"{kind}:{source}",
+                "source_id": source,
+                "title": title,
+                "region": region,
+                "type": kind,
+                "as_of": at,
+                "available_at": stamp.isoformat(),
+                "version": record_hash(row),
+                "source_version": (
+                    row.get("source_version")
+                    or row.get("release_id")
+                    or row.get("model_version")
+                    or row.get("version")
+                    or record_hash(row)
+                ),
+                "snapshot": row,
+            }
+        )
+
+    for card in market["cards"]:
+        title = card["name"]
+        if card.get("settle_price") is not None:
+            title += f" 结算价 {card['settle_price']:g} 元/吨"
+        add("market", card, title, card["as_of"])
+    if supply["status"] == "available":
+        add("supply", supply, f"{supply['marketing_year']} 中国玉米供需", supply["published_at"])
+    observations, assessments, policies = regional
+    by_code = {}
+    for row in observations:
+        if (
+            row.get("project_id") == project_id
+            and row["observation_date"] <= market["as_of"]
+            and available_at(row, row["observation_date"]) <= cutoff
+        ):
+            by_code[row["region_code"]] = data.public_row(row)
+    for row in by_code.values():
+        name = row["region_name"]
+        add("weather", row, f"{name} 气象与土壤", row["observation_date"], name)
+    for row in assessments:
+        if (
+            row.get("project_id") != project_id
+            or row["region_code"] not in by_code
+            or not data._cutoff(row["as_of"]) <= cutoff < data._cutoff(row["valid_until"])
+        ):
+            continue
+        name = by_code[row["region_code"]]["region_name"]
+        add(
+            "risk",
+            data.public_row(row),
+            f"{name} {row.get('hazard_name', row['hazard_type'])}",
+            row["as_of"],
+            name,
+        )
+    for row in policies:
+        if row.get("project_id") == project_id:
+            add(
+                "policy",
+                data.public_row(row),
+                row["title"],
+                row["published_at"],
+                row.get("region_name", ""),
+            )
+    return materials
+
+
+def _check_research(actor):
+    if actor.get("project_id") not in actor.get("project_ids", []) or not {
+        "research",
+        "read",
+    }.issubset(actor["actions"]):
+        raise HTTPException(403, detail={"message": "没有本项目研判权限"})
+
+
+def _verified_judgment(row, actor):
+    from app.platform.research_v3 import record_hash
+
+    doc = json.loads(row["payload"])
+    if doc.get("project_id") != actor["project_id"] or doc.get("owner_id") != actor["id"]:
+        return None
+    digest = doc.pop("_hash", None)
+    if row["id"] != doc["id"] or digest != record_hash(doc):
+        raise HTTPException(409, detail={"message": "判断资料核验失败"})
+    return doc
+
+
+def judgments(conn, actor):
+    _check_research(actor)
+    rows = conn.execute(
+        "SELECT id,payload FROM research_objects WHERE kind='v8_judgment' "
+        "AND JSON_EXTRACT(payload,'$.project_id')=? AND JSON_EXTRACT(payload,'$.owner_id')=? "
+        "ORDER BY sequence_no DESC",
+        (actor["project_id"], actor["id"]),
+    ).fetchall()
+    return [item for row in rows if (item := _verified_judgment(row, actor))]
+
+
+def judgment(conn, actor, judgment_id):
+    _check_research(actor)
+    row = conn.execute(
+        "SELECT id,payload FROM research_objects WHERE id=? AND kind='v8_judgment'", (judgment_id,)
+    ).fetchone()
+    item = _verified_judgment(row, actor) if row else None
+    if item is None:
+        raise HTTPException(404, detail={"message": "判断记录不存在或无权查看"})
+    cutoff = data._cutoff(item["as_of"] + "T18:00:00+08:00")
+    if any(
+        not m.get("available_at") or data._cutoff(m["available_at"]) > cutoff
+        for m in item["materials"]
+    ):
+        raise HTTPException(
+            409, detail={"message": "所选资料在判断截止时点未能核实，请重新记录判断"}
+        )
+    return item
+
+
+def judgment_context(actor, basis_id, scope="latest"):
+    """Reconstruct evidence at the insurer's valuation day, independently of today's cards."""
+    from app.platform.catalog_store import regional_context
+    from app.platform.market_clock_v8 import apply_times
+
+    _check_research(actor)
+    project = actor["project_id"]
+    if scope == "latest":
+        view = dashboard(project, actor, basis_id)
+        return {
+            "scope": scope,
+            "basis_id": view["basis_id"],
+            "as_of": view["market"]["as_of"],
+            "ticker": view["product"]["contract"].upper(),
+            "materials": view["materials"],
+        }
+    if scope != "valuation" or not basis_id:
+        raise ValueError("按产品估值日研判须选择可售档位")
+    product = _workspace(project, actor, basis_id)["product"]
+    ticker, day = product["contract"], product["as_of"]
+    cutoff = data._cutoff(day + "T18:00:00+08:00")
+    with closing(store.connect()) as conn:
+        rows = conn.execute(
+            "SELECT settle_price,payload FROM market_daily_bars WHERE ticker=? AND trade_date=?",
+            (ticker, day),
+        ).fetchall()
+        if len(rows) != 1:
+            raise HTTPException(409, detail={"message": "产品估值日缺少唯一行情"})
+        bar = apply_times(conn, [json.loads(rows[0]["payload"])])[0]
+    if (
+        not isinstance(bar, dict)
+        or bar.get("date") != day
+        or bar.get("trade_date") != day
+        or bar.get("ticker") != ticker
+        or not bar.get("source_version")
+        or not rows[0]["settle_price"]
+        or float(rows[0]["settle_price"]) != bar.get("settle_price")
+        or bar["settle_price"] <= 0
+    ):
+        raise HTTPException(409, detail={"message": "产品估值日结算价与来源版本不一致"})
+    stamp = data.available_time(bar, "platform_available")
+    if not stamp or stamp > cutoff or stamp.date() != cutoff.date():
+        raise HTTPException(409, detail={"message": "截至产品估值时点，指定合约结算价尚不可用"})
+    card = {**data.public_row(bar), "name": f"玉米期货 {ticker.upper()}", "as_of": day}
+    market = {"as_of": day, "cards": [card]}
+    supply, _ = _database_supply(cutoff)
+    return {
+        "scope": scope,
+        "basis_id": basis_id,
+        "ticker": ticker.upper(),
+        "as_of": day,
+        "materials": _materials(market, supply, regional_context(project), project),
+    }
+
+
+def record_judgment(body, actor):
+    from app.platform import research
+    from app.platform.research_v3 import record_hash
+
+    _check_research(actor)
+    project = actor["project_id"]
+    identity = [project, actor["id"], body["request_id"]]
+    key = "J-" + record_hash(identity)[:32]
+    # Preserve idempotence of requests submitted before the optional scope existed.
+    fingerprint = record_hash({k: v for k, v in body.items() if k != "scope" or v != "latest"})
+    with research.connection() as conn:
+        prior = conn.execute(
+            "SELECT id,payload FROM research_objects WHERE id=? AND kind='v8_judgment'", (key,)
+        ).fetchone()
+        if prior:
+            item = _verified_judgment(prior, actor)
+            if not item or item["fingerprint"] != fingerprint:
+                raise HTTPException(409, detail={"message": "请求编号已用于其他判断内容"})
+            return item
+        context = judgment_context(actor, body.get("basis_id"), body.get("scope", "latest"))
+        if body["as_of"] != context["as_of"]:
+            raise HTTPException(409, detail={"message": "行情截至日已变化，请刷新后重新核对"})
+        region = body["region"]
+        lookup = {item["id"]: item for item in context["materials"]}
+        selected = []
+        for ref in body["materials"]:
+            item = lookup.pop(ref["id"], None)
+            if not item or item["version"] != ref["version"]:
+                raise HTTPException(409, detail={"message": "选用资料重复或版本已变化，请重新核对"})
+            if item["region"] and item["region"] != region:
+                raise HTTPException(403, detail={"message": "不能引用其他地区资料"})
+            selected.append(item)
+        if region not in {m["region"] for m in context["materials"] if m["type"] == "weather"}:
+            raise HTTPException(403, detail={"message": "该地区不在项目资料范围内"})
+        doc = {
+            **body,
+            "materials": selected,
+            "id": key,
+            "owner_id": actor["id"],
+            "basis_id": context["basis_id"],
+            "project_id": project,
+            "ticker": context["ticker"],
+            "created_at": research.now(),
+            "fingerprint": fingerprint,
+        }
+        conn.execute(
+            "INSERT INTO research_objects(id,kind,payload) VALUES (?,'v8_judgment',?)",
+            (
+                key,
+                json.dumps({**doc, "_hash": record_hash(doc)}, ensure_ascii=False, allow_nan=False),
+            ),
+        )
+        return doc

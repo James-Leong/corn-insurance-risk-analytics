@@ -9,14 +9,19 @@ import io
 import json
 import math
 import statistics
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from uuid import uuid4
-from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
-from app.platform.data import _cutoff, query_data, safe_ratio, validate_trade_rows
+from app.platform.data import (
+    _cutoff,
+    is_public_source_uri,
+    query_data,
+    safe_ratio,
+    validate_trade_rows,
+)
 
 MODELS = [
     {"id": "naive_last", "name": "上一观察值基线", "parameters": {}},
@@ -50,6 +55,14 @@ def now() -> str:
 
 
 def internal(actor: dict) -> None:
+    if "actions" in actor:
+        if (
+            "research" not in actor["actions"]
+            or not actor.get("id")
+            or actor.get("project_id") not in actor.get("project_ids", [])
+        ):
+            raise HTTPException(403, detail={"message": "当前员工无本项目研究权限"})
+        return
     if actor.get("role") not in {"operator", "reviewer"}:
         raise HTTPException(
             403, detail={"code": "research_forbidden", "message": "研究仅向获授权的业务团队开放"}
@@ -93,6 +106,18 @@ def _insert(conn, kind: str, payload: dict, actor: dict) -> dict:
     return item
 
 
+def _visible(item: dict, actor: dict) -> bool:
+    if "actions" in actor:
+        if item.get("project_id") != actor["project_id"]:
+            return False
+        return item.get("owner_id") == actor["id"] or (
+            item.get("share_scope") == "team" and "team" in actor["actions"]
+        )
+    return (not item.get("project_id") or item["project_id"] in actor.get("project_ids", [])) and (
+        item.get("owner_id") == actor["id"] or item.get("share_scope") == "team"
+    )
+
+
 def _get(conn, kind: str, item_id: str, actor: dict) -> dict:
     internal(actor)
     row = conn.execute(
@@ -103,12 +128,7 @@ def _get(conn, kind: str, item_id: str, actor: dict) -> dict:
             404, detail={"code": "research_object_missing", "message": "研究对象不存在"}
         )
     item = json.loads(row["payload"])
-    project_id = item.get("project_id")
-    if project_id and project_id not in actor.get("project_ids", []):
-        raise HTTPException(
-            403, detail={"code": "research_scope_forbidden", "message": "无此项目研究访问权限"}
-        )
-    if item.get("share_scope", "private") == "private" and item["owner_id"] != actor["id"]:
+    if not _visible(item, actor):
         raise HTTPException(403, detail={"code": "research_private", "message": "研究尚未共享"})
     return item
 
@@ -117,17 +137,9 @@ def list_objects(kind: str, actor: dict) -> dict:
     internal(actor)
     with connection() as conn:
         rows = conn.execute(
-            "SELECT id FROM research_objects WHERE kind=? ORDER BY sequence_no DESC", (kind,)
+            "SELECT payload FROM research_objects WHERE kind=? ORDER BY sequence_no DESC", (kind,)
         ).fetchall()
-        items = []
-        for row in rows:
-            try:
-                item = _get(conn, kind, row["id"], actor)
-            except HTTPException as exc:
-                if exc.status_code == 403:
-                    continue
-                raise
-            items.append(item)
+        items = [item for row in rows if _visible(item := json.loads(row["payload"]), actor)]
     return {"items": items}
 
 
@@ -151,7 +163,7 @@ def save_dataset(payload: dict, actor: dict) -> dict:
         for key in ("series_id", "start_date", "end_date", "as_of", "availability_mode")
         if key in payload and payload[key] is not None
     }
-    result = query_data(query)
+    result = query_data(query, actor) if "actions" in actor else query_data(query)
     if not result["observations"]:
         raise ValueError("截止时点内没有可用观察值，不能保存空数据集")
     if len(result["observations"]) > 2500:
@@ -317,9 +329,7 @@ def save_factor(payload: dict, actor: dict) -> dict:
                 "methodology_version": "safe-factor-v1",
                 "share_scope": "team",
                 "preview": preview[-10:],
-                "warnings": [
-                    "预览为固定合成验算序列，非市场实测；窗口不足、缺失或分母为零返回N/A，只向后取样。"
-                ],
+                "warnings": ["预览使用固定序列核对公式。窗口不足、缺值或分母为零时显示为空。"],
             },
             actor,
         )
@@ -381,6 +391,8 @@ def run_experiment(payload: dict, actor: dict) -> dict:
         ):
             raise ValueError("实验与研究快照项目不一致")
         factor_ids = payload.get("factor_ids", [])
+        if len(set(factor_ids)) != len(factor_ids):
+            raise ValueError("请勿重复选择因子版本")
         if len(factor_ids) > 6:
             raise ValueError("单次研究最多6个因子")
         factors = [_get(conn, "factor", factor_id, actor) for factor_id in factor_ids]
@@ -391,6 +403,8 @@ def run_experiment(payload: dict, actor: dict) -> dict:
         if target not in {"price", "payout"}:
             raise ValueError("本期支持价格参考和赔款金额情景目标")
         params = payload.get("parameters", {})
+        if "actions" in actor and any(type(value) not in (int, float) for value in params.values()):
+            raise ValueError("模型参数须为数值")
         allowed = {"moving_average": {"window"}, "factor_ridge": {"alpha"}}.get(model, set())
         if set(params) - allowed:
             raise ValueError("模型包含未注册参数")
@@ -403,6 +417,14 @@ def run_experiment(payload: dict, actor: dict) -> dict:
         if model == "factor_ridge" and not factors:
             raise ValueError("因子岭回归至少选择一个因子")
         terms = payload.get("policy_terms") or {}
+        if "actions" in actor:
+            if target == "price" and terms:
+                raise ValueError("价格研究不使用赔付参数")
+            if target == "payout" and (
+                set(terms) != {"strike", "quantity"}
+                or any(type(value) not in (int, float) for value in terms.values())
+            ):
+                raise ValueError("赔付研究仅接受数值型保障价和吨数")
         strike, quantity = float(terms.get("strike", 0)), float(terms.get("quantity", 0))
         if target == "payout" and (
             not math.isfinite(strike + quantity) or strike <= 0 or quantity <= 0 or quantity > 1e8
@@ -415,7 +437,6 @@ def run_experiment(payload: dict, actor: dict) -> dict:
             "project_id": dataset.get("project_id"),
             "model_version": "registered-research-v1",
             "share_scope": "team",
-            "execution_mode": "research_only",
             "predictions": [],
             "metrics": {},
             "warnings": dataset["warnings"]
@@ -580,7 +601,13 @@ def run_experiment(payload: dict, actor: dict) -> dict:
         # The response exposes test results. Any subsequent candidate using these same
         # underlying data and test dates must be labelled reused, even with a new dataset id.
         signatures = [
-            _hash({"series_id": dataset["series"]["id"], "test_date": row["date"]})
+            _hash(
+                {
+                    "project": dataset.get("project_id"),
+                    "series_id": dataset["series"]["id"],
+                    "test_date": row["date"],
+                }
+            )
             for row in evaluated
         ]
         exposures = [
@@ -593,7 +620,9 @@ def run_experiment(payload: dict, actor: dict) -> dict:
         base["validation"] = {
             "test_reused": bool(existed),
             "independent_test": not bool(existed),
-            "previous_run_id": existed["run_id"] if existed else None,
+            "previous_run_id": existed["run_id"]
+            if existed and ("actions" not in actor or "team" in actor["actions"])
+            else None,
             "previously_exposed_count": sum(item is not None for item in exposures),
             "notice": "测试已被查看，本次属于重复评估，不再声明独立验证。"
             if existed
@@ -621,7 +650,7 @@ def save_report(payload: dict, actor: dict) -> dict:
     if project_id and project_id not in actor.get("project_ids", []):
         raise HTTPException(403, detail={"code": "project_forbidden", "message": "无此项目权限"})
     if payload.get("share_scope", "private") not in {"private", "team"}:
-        raise ValueError("报告共享范围仅支持private或team")
+        raise ValueError("报告可见范围仅支持私有或团队共享")
     with connection() as conn:
         run = _get(conn, "run", payload["run_id"], actor)
         if project_id and run.get("project_id") and project_id != run["project_id"]:
@@ -645,13 +674,17 @@ def save_report(payload: dict, actor: dict) -> dict:
         )
 
 
-def imported_data() -> list[dict]:
-    with connection() as conn:
+def imported_data(actor: dict | None = None) -> list[dict]:
+    from app.platform.store import connect
+
+    with closing(connect()) as conn:
         return [
-            json.loads(row["payload"])["data"]
+            item["data"]
             for row in conn.execute(
                 "SELECT payload FROM research_objects WHERE kind='data_import' ORDER BY sequence_no"
             )
+            if (item := json.loads(row["payload"])).get("project_id")
+            == (actor or {}).get("project_id")
         ]
 
 
@@ -659,8 +692,8 @@ def import_data(payload: dict, actor: dict) -> dict:
     """Content-only import: never fetch arbitrary URLs or execute spreadsheet formulas."""
     internal(actor)
     source_uri = payload["source_uri"]
-    if urlparse(source_uri).scheme not in {"https", "http"} or not urlparse(source_uri).netloc:
-        raise ValueError("原文链接必须为有效HTTP(S)地址")
+    if not is_public_source_uri(source_uri):
+        raise ValueError("请使用不含凭据、查询参数或片段的公开来源链接")
     _cutoff(payload["source_published_at"])
     rows = payload.get("rows") or []
     if payload.get("csv_content"):
@@ -773,14 +806,29 @@ def import_data(payload: dict, actor: dict) -> dict:
             "unit",
         )
     }
-    identity["is_fixture"] = bool(payload.get("is_fixture", False))
-    content_hash = _hash({"identity": identity, "rows": normalized})
+    if actor.get("project_id"):
+        identity["project_id"] = actor["project_id"]
+        if payload.get("is_fixture"):
+            raise ValueError("不支持指定资料来源类别")
+    else:
+        identity["is_fixture"] = bool(payload.get("is_fixture", False))
+    content_hash = _hash(
+        {"identity": identity, "rows": normalized, "name": payload["name"], "uri": source_uri}
+    )
+    if (
+        actor.get("project_id")
+        and payload.get("mode") == "confirm"
+        and payload.get("content_hash") != content_hash
+    ):
+        raise ValueError("资料内容已变化，请重新预览")
     with connection() as conn:
         previous = conn.execute(
             "SELECT payload FROM research_objects WHERE kind='data_import'"
         ).fetchall()
         for item in previous:
             existing = json.loads(item["payload"])
+            if existing.get("project_id") != actor.get("project_id"):
+                continue
             if existing["release_identity"] == identity:
                 if existing["content_hash"] == content_hash:
                     return {**existing, "duplicate": True}
@@ -903,6 +951,7 @@ def import_data(payload: dict, actor: dict) -> dict:
                 "share_scope": "team",
                 "content_hash": content_hash,
                 "release_identity": identity,
+                "project_id": actor.get("project_id"),
                 "row_count": len(normalized),
                 "immutable": True,
                 "status": "confirmed",

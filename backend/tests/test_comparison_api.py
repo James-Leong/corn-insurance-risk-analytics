@@ -3,7 +3,7 @@ import hashlib
 import json
 import pytest
 from fastapi.testclient import TestClient
-from app.main import app
+from legacy_app import app
 from app.api.comparison_routes import get_service
 from app.repositories.comparison_repository import ComparisonRepository
 from app.services.comparison_service import ComparisonService

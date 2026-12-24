@@ -5,8 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from datetime import UTC, date, datetime, timedelta
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from pydantic import HttpUrl
 
 from app.core.config import get_settings
 from app.repositories.market_cache import MarketCacheError, read_market_snapshot
@@ -58,7 +63,116 @@ def _manifest() -> dict | None:
         return None
 
 
-def catalog() -> dict:
+BEIJING = timezone(timedelta(hours=8))
+BAR_FIELDS = {
+    "settlePrice": "settle_price",
+    "closePrice": "close_price",
+    "turnoverVol": "volume",
+    "openInt": "open_interest",
+}
+
+
+def _project_catalog(actor: dict) -> dict:
+    from app.platform import store
+    from app.platform.research import imported_data
+    from app.platform.catalog_store import records
+
+    project = actor["project_id"]
+    if project not in actor.get("project_ids", []) or "read" not in actor["actions"]:
+        raise ValueError("无此项目数据权限")
+    regions = {row["region_code"] for row in records("environment_daily", project_id=project)}
+    sources = records("data_sources")
+    series = [
+        row
+        for row in records("data_series")
+        if row.get("project_id", project) == project
+        and (not row.get("region_code") or row["region_code"] in regions)
+        and row.get("status") == "available"
+    ]
+    with closing(store.connect()) as conn:
+        coverage = {
+            row["ticker"]: (str(row["start_date"]), str(row["end_date"]))
+            for row in conn.execute(
+                "SELECT ticker,MIN(trade_date) AS start_date,MAX(trade_date) AS end_date "
+                "FROM market_daily_bars GROUP BY ticker"
+            ).fetchall()
+        }
+    for item in series:
+        if item["kind"] == "market" and item["ticker"] in coverage:
+            item["start_date"], item["end_date"] = coverage[item["ticker"]]
+    for imported in imported_data(actor):
+        sources.append(imported["source"])
+        for raw in imported["series"]:
+            item = dict(raw)
+            metric = item["id"].split(".")[-1]
+            if item["kind"] == "supply_demand":
+                label = CASDE_FIELDS.get(metric) or {
+                    "imports_ty": "贸易年度进口",
+                    "exports_ty": "贸易年度出口",
+                }.get(metric, metric)
+                item["name"] = f"{item['entity_code']} {label}"
+            else:
+                for key, label in {
+                    "import": "进口",
+                    "export": "出口",
+                    "reimport": "复进口",
+                    "reexport": "复出口",
+                }.items():
+                    item["name"] = item["name"].replace(f" {key} ", f" {label} ")
+            series.append(item)
+    return {
+        "sources": [
+            public_row(row) for row in sources if row.get("project_id", project) == project
+        ],
+        "series": [public_row(row) for row in sorted(series, key=lambda row: row["id"])],
+    }
+
+
+def is_public_source_uri(value: object) -> bool:
+    """Check a stable citation locally. Never fetch the URL or resolve its host."""
+    if not isinstance(value, str) or not 8 <= len(value) <= 1000:
+        return False
+    if any(ch.isspace() or not ch.isprintable() for ch in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        if not parts.netloc or "@" in parts.netloc or "%" in parts.netloc:
+            return False
+        if any(char in unquote(value) for char in ("?", "#", "\\", "\r", "\n", "\0")):
+            return False
+        url = HttpUrl(value)
+        host = (url.host or "").strip("[]").rstrip(".").lower()
+    except ValueError:
+        return False
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return "." in host and not host.endswith((".localhost", ".local", ".internal"))
+    return address.is_global and not address.is_multicast
+
+
+def redact_source_links(value):
+    """Omit unsafe legacy links from projections without mutating the stored evidence."""
+    if isinstance(value, list):
+        return [redact_source_links(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: redact_source_links(item)
+            for key, item in value.items()
+            if key != "source_uri" or is_public_source_uri(item)
+        }
+    return value
+
+
+def public_row(row: dict) -> dict:
+    return redact_source_links(
+        {k: v for k, v in row.items() if k not in {"is_fixture", "origin_type", "seed_batch"}}
+    )
+
+
+def catalog(actor: dict | None = None) -> dict:
+    if actor and actor.get("project_id"):
+        return _project_catalog(actor)
     manifest = _manifest()
     coverage = {}
     if manifest:
@@ -192,7 +306,7 @@ def catalog() -> dict:
         series = [
             row for row in series if row.get("status") not in {"unavailable", "not_connected"}
         ]
-    return {"sources": sources, "series": series}
+    return redact_source_links({"sources": sources, "series": series})
 
 
 def safe_ratio(
@@ -207,13 +321,52 @@ def safe_ratio(
 
 def _cutoff(value: str, *, end_of_day: bool = True) -> datetime:
     if len(value) == 10:
-        result = datetime.combine(date.fromisoformat(value), datetime.min.time(), tzinfo=UTC)
+        result = datetime.combine(date.fromisoformat(value), datetime.min.time(), tzinfo=BEIJING)
         return result + timedelta(days=1) if end_of_day else result
     result = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return result.replace(tzinfo=UTC) if result.tzinfo is None else result.astimezone(UTC)
+    return result.replace(tzinfo=BEIJING) if result.tzinfo is None else result.astimezone(BEIJING)
 
 
-def query_data(request: dict) -> dict:
+def available_time(row: dict, mode: str) -> datetime | None:
+    published = row.get("source_published_at")
+    if not published or row.get("publication_time_precision") in {"unverified", "date"}:
+        published = (published or row.get("source_date") or row["date"])[:10]
+    released = _cutoff(published)
+    if mode == "source_published":
+        return released
+    seen = row.get("first_seen_at")
+    return max(released, _cutoff(seen)) if seen else None
+
+
+def _bar_points(series: dict) -> list[dict]:
+    from app.platform.market_clock_v8 import market_history
+
+    field = BAR_FIELDS[series["field"]]
+    points = []
+    for bar in market_history(series["ticker"]):
+        points.append(
+            {
+                "series_id": series["id"],
+                "ticker": series["ticker"],
+                "date": bar["date"],
+                "value": bar.get(field),
+                "source_published_at": bar.get("source_published_at"),
+                "publication_time_precision": bar.get("publication_time_precision"),
+                "availability_basis": bar.get("availability_basis"),
+                "first_seen_at": bar.get("first_seen_at"),
+                "release_id": bar["source_version"],
+                "source_revision": "日行情",
+                "quality_flag": bar.get("quality_flag")
+                if bar.get(field) is not None
+                else "missing",
+                "source_attribute": series["field"],
+                "period_type": "trading_day",
+            }
+        )
+    return points
+
+
+def query_data(request: dict, actor: dict | None = None) -> dict:
     for key in ("start_date", "end_date"):
         if request.get(key):
             date.fromisoformat(request[key])
@@ -224,7 +377,8 @@ def query_data(request: dict) -> dict:
     ):
         raise ValueError("查询起点不能晚于终点")
     series_id = request["series_id"]
-    series = next((item for item in catalog()["series"] if item["id"] == series_id), None)
+    project = (actor or {}).get("project_id")
+    series = next((item for item in catalog(actor)["series"] if item["id"] == series_id), None)
     if series is None:
         raise ValueError("指标不存在，请从数据目录选择")
     result = {"series": series, "observations": [], "warnings": [], "status": series["status"]}
@@ -234,11 +388,16 @@ def query_data(request: dict) -> dict:
     observations = []
     from app.platform.catalog_store import records
 
-    database_observations = records("data_observations", series_id=series_id)
-    if database_observations:
+    bars = project and series["kind"] == "market"
+    database_observations = [] if bars else records("data_observations", series_id=series_id)
+    if bars:
+        observations = _bar_points(series)
+    elif database_observations:
         observations = sorted(
             database_observations, key=lambda row: (row["date"], row.get("source_revision", ""))
         )
+    elif project and not series_id.startswith("manual."):
+        result["warnings"].append("当前指标缺少观测记录。")
     elif series["kind"] == "market":
         settings = get_settings()
         manifest = _manifest()
@@ -269,9 +428,7 @@ def query_data(request: dict) -> dict:
                     "availability_note": "原始发布时间未核实；来源回放按下一自然日可用假设。",
                 }
             )
-        result["warnings"].append(
-            "历史日行情的原始发布时间未核实；source_published回放采用下一自然日可用假设，不宣称精确时点回测。"
-        )
+        result["warnings"].append("历史日行情的原始发布时间未核实，按来源回放时从下一自然日算起。")
     elif series["source_id"] == "casde":
         doc = read_casde()
         for column in doc["columns"]:
@@ -326,14 +483,14 @@ def query_data(request: dict) -> dict:
     else:
         from app.platform.research import imported_data
 
-        for imported in imported_data():
+        for imported in imported_data(actor):
             observations.extend(
                 row for row in imported["observations"] if row["series_id"] == series_id
             )
         result["warnings"].append(
             "人工导入数据；平台未向原发布机构核验真实性，须由业务复核原始文件。"
         )
-        if any(row.get("quality_flag") == "fixture" for row in observations):
+        if not project and any(row.get("quality_flag") == "fixture" for row in observations):
             result["warnings"].append(
                 "当前为合成验收样例（fixture），不代表真实国家供需或实际贸易数据。"
             )
@@ -342,21 +499,21 @@ def query_data(request: dict) -> dict:
     mode = request.get("availability_mode", "source_published")
     if mode not in {"source_published", "platform_available"}:
         raise ValueError("未知的数据可得时点模式")
+    if as_of and len(request["as_of"]) == 10:
+        as_of -= timedelta(microseconds=1)
     for row in observations:
         if start and row["date"] < start or end and row["date"] > end:
             continue
-        published = row.get("source_published_at")
-        # A date-only release is conservatively unavailable until the next UTC day.
-        source_time = _cutoff(published) if published else _cutoff(row["date"])
-        if mode == "platform_available" and not row.get("first_seen_at"):
+        if project and row.get("project_id", project) != project:
+            continue
+        available = available_time(row, mode)
+        if available is None:
             raise ValueError("记录缺少可核验首次入库时间，不能按平台历史可得时点回放")
-        available = _cutoff(row["first_seen_at"]) if mode == "platform_available" else source_time
-        if as_of and available >= as_of:
+        if as_of and (available > as_of or row["date"] > as_of.date().isoformat()):
             continue
-        if as_of and _cutoff(row["date"], end_of_day=False) >= as_of:
-            continue
-        result["observations"].append(row)
+        result["observations"].append(public_row(row) if project else redact_source_links(row))
     result["availability_mode"] = mode
+    result["as_of"] = request.get("as_of")
     return result
 
 

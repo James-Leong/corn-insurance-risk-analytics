@@ -29,18 +29,24 @@ def public_user(row) -> dict:
     }
 
 
+def authenticate(connection, username: str, password: str):
+    """Verify managed credentials without creating a session."""
+    row = connection.execute(
+        "SELECT * FROM platform_users WHERE username = ?", (username,)
+    ).fetchone()
+    # Use the same expensive derivation on unknown users to reduce timing differences.
+    actual = password_hash(password, row["salt"] if row else "00" * 16)
+    if not row or not hmac.compare_digest(actual, row["password_hash"]):
+        raise HTTPException(
+            401, detail={"code": "invalid_credentials", "message": "账号或密码不正确"}
+        )
+    return row
+
+
 def login(username: str, password: str) -> dict:
     with transaction() as connection:
         ensure_schema(connection)
-        row = connection.execute(
-            "SELECT * FROM platform_users WHERE username = ?", (username,)
-        ).fetchone()
-        # Use the same expensive derivation on unknown users to reduce timing differences.
-        actual = password_hash(password, row["salt"] if row else "00" * 16)
-        if not row or not hmac.compare_digest(actual, row["password_hash"]):
-            raise HTTPException(
-                401, detail={"code": "invalid_credentials", "message": "账号或密码不正确"}
-            )
+        row = authenticate(connection, username, password)
         token = secrets.token_urlsafe(40)
         expires_at = (datetime.now(UTC) + timedelta(hours=12)).isoformat()
         connection.execute(

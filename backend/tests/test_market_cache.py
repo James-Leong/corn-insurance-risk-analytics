@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 from app.core.config import get_settings
-from app.main import app
+from legacy_app import app
 from app.repositories.market_cache import MarketCacheError, read_market_snapshot
 from research.ingest import CachedUqer, END, START, TICKERS, acquire
 

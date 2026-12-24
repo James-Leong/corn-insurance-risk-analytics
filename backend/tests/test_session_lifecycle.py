@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
-from app.main import app
+from legacy_app import app
 from app.platform import auth, store
 from tools.generate_user_dml import build_user_dml, write_private_dml
 

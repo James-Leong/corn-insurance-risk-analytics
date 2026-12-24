@@ -4,6 +4,7 @@ import secrets
 
 import pytest
 
+from app.core.config import get_settings
 from app.platform.auth import password_hash
 from app.platform import store
 from app.platform.store import ensure_schema, transaction
@@ -12,6 +13,7 @@ from database_fixture import TestConnection, create_test_schema
 
 @pytest.fixture(autouse=True)
 def isolate_platform_database(monkeypatch, tmp_path):
+    monkeypatch.setattr(get_settings(), "app_env", "demo")
     path = tmp_path / "unit-test.sqlite3"
     create_test_schema(path)
     monkeypatch.setenv("PLATFORM_DATABASE_URL", "mysql://unit-test.invalid/isolated_unit_test")
@@ -42,3 +44,27 @@ def platform_accounts(isolate_platform_database, account_password):
                 ),
             )
     return account_password
+
+
+@pytest.fixture
+def employee_credentials(isolate_platform_database):
+    """Install only requested test accounts and exercise real credential verification."""
+    from app.platform.portal_v3 import EMPLOYEE_ACCOUNTS
+
+    users = {}
+
+    def credentials(employee="EMP-001"):
+        if employee not in users:
+            user_id, role = EMPLOYEE_ACCOUNTS[employee]
+            username = "fixture-" + employee
+            salt = secrets.token_hex(16)
+            password = secrets.token_urlsafe(24)
+            with transaction() as connection:
+                connection.execute(
+                    "INSERT INTO platform_users VALUES (?, ?, ?, ?, ?, ?)",
+                    (user_id, username, employee, role, salt, password_hash(password, salt)),
+                )
+            users[employee] = {"username": username, "password": password}
+        return users[employee]
+
+    return credentials

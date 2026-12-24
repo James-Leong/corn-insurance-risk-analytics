@@ -1,0 +1,221 @@
+.plan-design {
+  display: grid;
+  grid-template-columns: clamp(305px, 30%, 380px) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+.plan-design .plan-controls {
+  padding: 18px;
+}
+.plan-design .plan-controls,
+.plan-design .plan-controls fieldset,
+.plan-design .v-stack {
+  gap: 12px;
+}
+.plan-design .v-fields {
+  gap: 10px;
+}
+.plan-design .region-fields {
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+}
+.plan-design :is(.plan-controls, .plan-scenario) h2 {
+  font-size: 17px;
+}
+.plan-design .plan-controls label,
+.plan-design .plan-scenario label {
+  gap: 5px;
+  font-size: 13px;
+}
+.plan-design :is(.plan-controls, .plan-scenario) :is(input:not([type='checkbox'], [type='range']), select) {
+  height: 37px;
+  padding: 6px 8px;
+}
+.plan-design .plan-picks > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 5px;
+}
+.plan-design .plan-picks label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #cdd8e6;
+  border-radius: 6px;
+  padding: 7px 8px;
+  cursor: pointer;
+  justify-content: center;
+}
+.plan-design .plan-picks label:has(:checked) {
+  color: var(--v-primary, #2456a6);
+  background: var(--v-soft, #edf4ff);
+  border-color: #95b6e5;
+}
+.plan-design .plan-picks input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--v-primary, #2456a6);
+}
+.plan-design .select-report {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 6px;
+}
+.plan-design .v-btn {
+  padding: 7px 11px;
+  min-height: 37px;
+}
+.plan-design .v-actions .v-btn {
+  flex: 1;
+}
+.plan-design .plan-terms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 12px 15px;
+  background: var(--v-soft, #edf4ff);
+  border-radius: 8px;
+  color: #314c71;
+  font-size: 13px;
+}
+.plan-design .plan-terms b {
+  color: var(--v-primary, #2456a6);
+}
+.plan-reason summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--v-primary, #2456a6);
+}
+.plan-reason textarea {
+  width: 100%;
+  border-radius: 5px;
+  border: 1px solid #cdd8e6;
+}
+.plan-reason label {
+  margin-top: 10px;
+}
+.plan-design .advice-panel {
+  padding: 16px 18px;
+  gap: 11px;
+}
+.plan-design .advice-fields {
+  display: grid;
+  grid-template-columns: minmax(116px, 1fr) minmax(264px, 2fr);
+  align-items: end;
+  gap: 10px;
+}
+.advice-panel input[type="number"] {
+  height: 36px;
+  padding: 6px 9px;
+}
+@media (max-width: 510px) {
+  .plan-design .advice-fields {
+    grid-template-columns: 1fr;
+  }
+}
+.plan-design .fee-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: #0b654f;
+  font-size: 14px;
+  background: #ecf7f4;
+  border-radius: 6px;
+  padding: 10px;
+  overflow-wrap: anywhere;
+}
+.plan-design .plan-controls p {
+  margin: 0;
+  line-height: 1.5;
+}
+@media (max-width: 930px) {
+  .plan-design {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plan-design .plan-controls fieldset {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end;
+  }
+  .plan-design .plan-controls fieldset > * {
+    min-width: 0;
+  }
+  .plan-design .plan-controls fieldset > :is(p, small, section, .v-actions, .v-row) {
+    grid-column: 1/-1;
+  }
+}
+@media (max-width: 690px) {
+  .plan-design .plan-controls fieldset {
+    display: flex;
+    align-items: stretch;
+  }
+  .plan-design .plan-controls {
+    padding: 14px;
+  }
+}
+@media (min-width: 931px) and (max-height: 820px) {
+  .plan-design .plan-controls,
+  .plan-design .plan-controls fieldset,
+  .plan-design .plan-scenario,
+  .plan-design .v-stack {
+    gap: 8px;
+  }
+  .plan-design .plan-controls,
+  .plan-design .plan-scenario {
+    padding: 12px 15px;
+  }
+}
+.plan-design .advice-panel fieldset {
+  gap: 9px;
+}
+.preferences {
+  display: grid;
+  gap: 6px;
+  color: #43546d;
+  font-size: 13px;
+  font-weight: 550;
+}
+.preferences > div {
+  display: flex;
+  gap: 5px;
+}
+.preferences label {
+  display: flex;
+  flex: 1;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  border: 1px solid #ccd7e7;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.preferences label:has(:checked) {
+  color: var(--v-primary, #2456a6);
+  background: var(--v-soft, #edf4ff);
+  border-color: #95b6e5;
+}
+.preferences input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--v-primary, #2456a6);
+}
+.business-needs summary {
+  font-size: 13px;
+  cursor: pointer;
+  color: var(--v-primary, #2456a6);
+  line-height: 1.5;
+}
+.business-needs .v-fields {
+  margin-top: 9px;
+}
+@media print {
+  .plan-design .advice-panel {
+    display: none !important;
+  }
+}
