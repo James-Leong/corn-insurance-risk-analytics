@@ -5,13 +5,13 @@ import hashlib
 import json
 import sys
 from contextlib import closing
-from datetime import datetime, timedelta
 from pathlib import Path
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.platform import receipts_v8, store  # noqa: E402
+from app.platform.sales_clock_v8 import sample_time  # noqa: E402
 
 # Independent channel data for the 2250 / 50 t contract, not derived from a
 # platform payout. Separate decisions, transfers and sampling can arrive later.
@@ -54,8 +54,19 @@ def sample_event(row, stage):
             "customer_ref",
         )
     }
-    at = datetime.fromisoformat(row["dispatched_at"]) + timedelta(milliseconds=100 * index)
-    event.update(event_id=f"EV-{token}-{index}", step_no=index, occurred_at=at.isoformat())
+    snapshot = json.loads(row["payload"])
+    settled = stage in (
+        "progress",
+        "four",
+        "five",
+        "assessment",
+        "approval",
+        "partial",
+        "paid",
+        "repeat",
+    )
+    at = sample_time(row["dispatched_at"], snapshot["product"], index, settled)
+    event.update(event_id=f"EV-{token}-{index}", step_no=index, occurred_at=at)
     reasons = {
         "late": "请核对原申请中的采价日期",
         "supplement1": "请补充种植面积证明",
@@ -74,7 +85,6 @@ def sample_event(row, stage):
     if stage == "progress":
         return dict(event, status="settled")
 
-    snapshot = json.loads(row["payload"])
     quote = snapshot["quote"]
     if stage == "changed":
         return dict(event, status="quote_changed", external_premium=quote["premium"] + 50)

@@ -23,7 +23,7 @@ def dispatch(channel, envelope):
                 channel["channel_id"],
                 status,
                 json.dumps(envelope, allow_nan=False),
-                core_v3.now(),
+                channel.get("business_at") or core_v3.now(),
             ),
         )
         if channel["delivery"] == "accepted":
@@ -47,6 +47,6 @@ def dispatch(channel, envelope):
                     "status": "accepted",
                     "step_no": 1,
                     "acceptance_no": core_v3.identifier("AC"),
-                    "occurred_at": core_v3.now(),
+                    "occurred_at": channel.get("business_at") or core_v3.now(),
                 },
             )
